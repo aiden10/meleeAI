@@ -1,0 +1,46 @@
+target_character: GANONDORF
+hf_repo_id: erickfm/slippi-public-dataset-v3.7
+seed: 42
+val_fraction: 0.10
+
+stages:
+  - BATTLEFIELD
+  - FINAL_DESTINATION
+  - YOSHIS_STORY
+  - DREAM_LAND_64
+  - POKEMON_STADIUM
+
+ingest:
+  batch_size: 50
+  min_usable_frames: 1800
+  reaction_delay_frames: 1
+  val_chunk_size: 50
+
+model:
+  trunk: mlp
+  context_frames: 8
+  dropout: 0.1
+  self_action_vocab: 400
+  self_action_emb_dim: 32
+  opp_action_vocab: 342
+  opp_action_emb_dim: 16
+  stage_vocab: 5
+  stage_emb_dim: 4
+
+train:
+  batch_size: 512
+  epochs_per_batch: 2
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  grad_clip_norm: 1.0
+  loss_weights:
+    main: 1.0
+    cstick: 0.5
+    buttons: 1.5
+  num_workers: 0
+
+paths:
+  state_dir: state
+  tmp_raw_dir: data/tmp_raw
+  shards_dir: data/shards
+  checkpoints_dir: checkpoints

@@ -1,0 +1,133 @@
+"""Canonical constants, character/stage mappings, stick centroids, and button bitmasks."""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, List, Tuple
+
+import numpy as np
+
+# Character mapping:
+# slp_external_id: CSS character ID in .slp game.start.players
+# internal_id: In-game character ID in .slp post.character and libmelee.Character
+# libmelee_name: Enum member name in melee.Character
+# hf_dir: Directory name in erickfm/slippi-public-dataset-v3.7
+# max_jumps: Maximum air/ground jumps for normalization
+CHARACTER_INFO: Dict[str, Dict[str, object]] = {
+    "MARIO": {"slp_external_id": 8, "internal_id": 0, "libmelee_name": "MARIO", "hf_dir": "MARIO", "max_jumps": 2},
+    "FOX": {"slp_external_id": 2, "internal_id": 1, "libmelee_name": "FOX", "hf_dir": "FOX", "max_jumps": 2},
+    "CAPTAIN_FALCON": {"slp_external_id": 0, "internal_id": 2, "libmelee_name": "CPTFALCON", "hf_dir": "CAPTAIN_FALCON", "max_jumps": 2},
+    "DONKEY_KONG": {"slp_external_id": 1, "internal_id": 3, "libmelee_name": "DK", "hf_dir": "DONKEY_KONG", "max_jumps": 2},
+    "KIRBY": {"slp_external_id": 4, "internal_id": 4, "libmelee_name": "KIRBY", "hf_dir": "KIRBY", "max_jumps": 6},
+    "BOWSER": {"slp_external_id": 5, "internal_id": 5, "libmelee_name": "BOWSER", "hf_dir": "BOWSER", "max_jumps": 2},
+    "LINK": {"slp_external_id": 6, "internal_id": 6, "libmelee_name": "LINK", "hf_dir": "LINK", "max_jumps": 2},
+    "SHEIK": {"slp_external_id": 19, "internal_id": 7, "libmelee_name": "SHEIK", "hf_dir": "SHEIK", "max_jumps": 2},
+    "NESS": {"slp_external_id": 11, "internal_id": 8, "libmelee_name": "NESS", "hf_dir": "NESS", "max_jumps": 2},
+    "PEACH": {"slp_external_id": 12, "internal_id": 9, "libmelee_name": "PEACH", "hf_dir": "PEACH", "max_jumps": 2},
+    "ICE_CLIMBERS": {"slp_external_id": 14, "internal_id": 10, "libmelee_name": "POPO", "hf_dir": "ICE_CLIMBERS", "max_jumps": 2},
+    "PIKACHU": {"slp_external_id": 13, "internal_id": 12, "libmelee_name": "PIKACHU", "hf_dir": "PIKACHU", "max_jumps": 2},
+    "SAMUS": {"slp_external_id": 16, "internal_id": 13, "libmelee_name": "SAMUS", "hf_dir": "SAMUS", "max_jumps": 2},
+    "YOSHI": {"slp_external_id": 17, "internal_id": 14, "libmelee_name": "YOSHI", "hf_dir": "YOSHI", "max_jumps": 2},
+    "JIGGLYPUFF": {"slp_external_id": 15, "internal_id": 15, "libmelee_name": "JIGGLYPUFF", "hf_dir": "JIGGLYPUFF", "max_jumps": 6},
+    "MEWTWO": {"slp_external_id": 10, "internal_id": 16, "libmelee_name": "MEWTWO", "hf_dir": "MEWTWO", "max_jumps": 2},
+    "LUIGI": {"slp_external_id": 7, "internal_id": 17, "libmelee_name": "LUIGI", "hf_dir": "LUIGI", "max_jumps": 2},
+    "MARTH": {"slp_external_id": 9, "internal_id": 18, "libmelee_name": "MARTH", "hf_dir": "MARTH", "max_jumps": 2},
+    "ZELDA": {"slp_external_id": 18, "internal_id": 19, "libmelee_name": "ZELDA", "hf_dir": "ZELDA", "max_jumps": 2},
+    "YOUNG_LINK": {"slp_external_id": 21, "internal_id": 20, "libmelee_name": "YLINK", "hf_dir": "YOUNG_LINK", "max_jumps": 2},
+    "DR_MARIO": {"slp_external_id": 22, "internal_id": 21, "libmelee_name": "DOC", "hf_dir": "DR_MARIO", "max_jumps": 2},
+    "FALCO": {"slp_external_id": 20, "internal_id": 22, "libmelee_name": "FALCO", "hf_dir": "FALCO", "max_jumps": 2},
+    "PICHU": {"slp_external_id": 24, "internal_id": 23, "libmelee_name": "PICHU", "hf_dir": "PICHU", "max_jumps": 2},
+    "GAME_AND_WATCH": {"slp_external_id": 3, "internal_id": 24, "libmelee_name": "GAMEANDWATCH", "hf_dir": "GAME_AND_WATCH", "max_jumps": 2},
+    "GANONDORF": {"slp_external_id": 25, "internal_id": 25, "libmelee_name": "GANONDORF", "hf_dir": "GANONDORF", "max_jumps": 2},
+    "ROY": {"slp_external_id": 23, "internal_id": 26, "libmelee_name": "ROY", "hf_dir": "ROY", "max_jumps": 2},
+}
+
+# Stage mapping:
+# canonical_name -> (slp_external_id, libmelee_internal_id, edge_x, libmelee_name, filename_tags)
+STAGE_INFO: Dict[str, Tuple[int, int, float, str, Tuple[str, ...]]] = {
+    "BATTLEFIELD": (31, 24, 68.4, "BATTLEFIELD", ("(BF)",)),
+    "FINAL_DESTINATION": (32, 25, 85.5657, "FINAL_DESTINATION", ("(FD)",)),
+    "YOSHIS_STORY": (8, 6, 56.0, "YOSHIS_STORY", ("(YS)",)),
+    "DREAM_LAND_64": (28, 26, 77.2713, "DREAMLAND", ("(DL)",)),
+    "POKEMON_STADIUM": (3, 18, 87.75, "POKEMON_STADIUM", ("(PS)",)),
+    "FOUNTAIN_OF_DREAMS": (2, 8, 63.3475, "FOUNTAIN_OF_DREAMS", ("(FOD)",)),
+}
+
+ALL_KNOWN_STAGE_TAGS: Tuple[str, ...] = tuple(
+    tag.upper() for info in STAGE_INFO.values() for tag in info[4]
+)
+
+
+def build_stage_maps(stage_names: List[str]) -> Dict[str, object]:
+    """Build deterministic canonical stage index maps for the configured whitelist."""
+    slp_to_idx: Dict[int, int] = {}
+    libmelee_to_idx: Dict[int, int] = {}
+    idx_to_edge_x: Dict[int, float] = {}
+    idx_to_name: Dict[int, str] = {}
+    whitelisted_tags = set()
+
+    for idx, name in enumerate(stage_names):
+        key = name.upper()
+        if key not in STAGE_INFO:
+            raise ValueError(f"Unknown stage name in config: {name!r}")
+        slp_id, lib_id, edge_x, _, tags = STAGE_INFO[key]
+        slp_to_idx[slp_id] = idx
+        libmelee_to_idx[lib_id] = idx
+        idx_to_edge_x[idx] = edge_x
+        idx_to_name[idx] = key
+        for tag in tags:
+            whitelisted_tags.add(tag.upper())
+
+    non_whitelisted_tags = tuple(
+        tag for tag in ALL_KNOWN_STAGE_TAGS if tag not in whitelisted_tags
+    )
+    return {
+        "slp_to_idx": slp_to_idx,
+        "libmelee_to_idx": libmelee_to_idx,
+        "idx_to_edge_x": idx_to_edge_x,
+        "idx_to_name": idx_to_name,
+        "non_whitelisted_filename_tags": non_whitelisted_tags,
+    }
+
+
+def _build_main_stick_centroids() -> np.ndarray:
+    """17 deterministic main stick centroids: 0=neutral, 1..8=0.55 ring, 9..16=1.0 ring."""
+    centroids = np.zeros((17, 2), dtype=np.float32)
+    for k in range(8):
+        angle = math.radians(k * 45.0)
+        cx = math.cos(angle)
+        cy = math.sin(angle)
+        centroids[1 + k] = (0.55 * cx, 0.55 * cy)
+        centroids[9 + k] = (1.0 * cx, 1.0 * cy)
+    return centroids
+
+
+MAIN_STICK_CENTROIDS: np.ndarray = _build_main_stick_centroids()
+
+# 5 deterministic C-stick centroids: Neutral, Right, Up, Left, Down
+CSTICK_CENTROIDS: np.ndarray = np.array(
+    [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [-1.0, 0.0],
+        [0.0, -1.0],
+    ],
+    dtype=np.float32,
+)
+
+# Slippi physical button bitmasks (pre-frame buttons_physical)
+BTN_Z = 0x0010
+BTN_R = 0x0020
+BTN_L = 0x0040
+BTN_A = 0x0100
+BTN_B = 0x0200
+BTN_X = 0x0400
+BTN_Y = 0x0800
+
+BUTTON_NAMES: Tuple[str, ...] = ("A", "B", "Jump", "Z", "Shield")
+
+CONT_DIM = 25
+SELF_ACTION_MAX = 399
+OPP_ACTION_MAX = 341
+TRIGGER_THRESHOLD = 0.3
