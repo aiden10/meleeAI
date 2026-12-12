@@ -191,6 +191,7 @@ def run_pipeline(
     metrics_csv = paths["state_dir"] / "metrics.csv"
     eval_live_cfg = config.get("eval_live", {})
     eval_live_enabled = bool(eval_live_cfg.get("enabled", False))
+    eval_every = max(1, int(eval_live_cfg.get("eval_every_n_batches", 1)))
     uncommitted_batches = 0
     last_batch_id: Optional[int] = None
 
@@ -280,7 +281,12 @@ def run_pipeline(
             extra={"batch_id": batch_id, "progress": progress},
         )
 
-        if eval_live_enabled:
+        is_last_batch = (next_train_idx >= len(train_files)) or (
+            max_batches is not None and (batch_id + 1) >= max_batches
+        )
+        should_eval_cpu = eval_live_enabled and ((batch_id % eval_every == 0) or is_last_batch)
+
+        if should_eval_cpu:
             cpu_metrics = evaluate_vs_cpu(
                 checkpoint_path=latest_ckpt,
                 iso_path=str(eval_live_cfg["iso_path"]),
@@ -294,13 +300,16 @@ def run_pipeline(
                 temperature=float(eval_live_cfg.get("temperature", 0.8)),
                 max_match_frames=int(eval_live_cfg.get("max_match_frames", 29400)),
                 menu_timeout_sec=float(eval_live_cfg.get("menu_timeout_sec", 120.0)),
+                gfx_backend=str(eval_live_cfg.get("gfx_backend", "")),
+                emulation_speed=float(eval_live_cfg.get("emulation_speed", 1.0)),
+                blocking_input=bool(eval_live_cfg.get("blocking_input", False)),
             )
         else:
             cpu_metrics = {
-                "cpu_stocks_taken": 0,
-                "cpu_stocks_lost": 0,
-                "cpu_match_won": 0,
-                "cpu_match_frames": 0,
+                "cpu_stocks_taken": "",
+                "cpu_stocks_lost": "",
+                "cpu_match_won": "",
+                "cpu_match_frames": "",
                 "cpu_eval_status": "skipped",
             }
 
@@ -316,14 +325,19 @@ def run_pipeline(
         _append_metrics_row(metrics_csv, row)
         atomic_write_json(progress_path, progress)
 
+        cpu_summary = (
+            f"{cpu_metrics['cpu_stocks_taken']}-{cpu_metrics['cpu_stocks_lost']} "
+            f"({cpu_metrics['cpu_eval_status']}, {cpu_metrics['cpu_match_frames']}f)"
+            if should_eval_cpu
+            else "skipped"
+        )
         print(
             f"[Batch {batch_id:04d}] train_frames={train_frames} | "
             f"train_loss={train_metrics['train_loss_total']:.4f} | "
             f"val_loss={val_metrics['val_loss_total']:.4f} | "
             f"val_main_acc_nn={val_metrics['val_main_acc_non_neutral']:.4f} | "
             f"val_btn_f1={val_metrics['val_button_macro_f1']:.4f} | "
-            f"cpu_stocks={cpu_metrics['cpu_stocks_taken']}-{cpu_metrics['cpu_stocks_lost']} "
-            f"({cpu_metrics['cpu_eval_status']}, {cpu_metrics['cpu_match_frames']}f)"
+            f"cpu_stocks={cpu_summary}"
         )
 
         uncommitted_batches += 1

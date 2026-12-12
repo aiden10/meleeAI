@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import time
 from collections import deque
@@ -244,6 +245,31 @@ def _resolve_enum_by_name(enum_cls: Any, name: str) -> Any:
     return getattr(enum_cls, key)
 
 
+def _patch_dolphin_speed_configs(dolphin_config_dir: Path, emulation_speed: float) -> None:
+    """Configure Dolphin.ini EmulationSpeed and GFX.ini VSync for fast-forward evaluation."""
+    dolphin_config_dir.mkdir(parents=True, exist_ok=True)
+
+    dolphin_ini = dolphin_config_dir / "Dolphin.ini"
+    cp = configparser.ConfigParser()
+    if dolphin_ini.is_file():
+        cp.read(dolphin_ini)
+    if not cp.has_section("Core"):
+        cp.add_section("Core")
+    cp.set("Core", "EmulationSpeed", f"{float(emulation_speed):.8f}")
+    with open(dolphin_ini, "w", encoding="utf-8") as f:
+        cp.write(f)
+
+    gfx_ini = dolphin_config_dir / "GFX.ini"
+    gfx_cp = configparser.ConfigParser()
+    if gfx_ini.is_file():
+        gfx_cp.read(gfx_ini)
+    if not gfx_cp.has_section("Hardware"):
+        gfx_cp.add_section("Hardware")
+    gfx_cp.set("Hardware", "VSync", "False")
+    with open(gfx_ini, "w", encoding="utf-8") as f:
+        gfx_cp.write(f)
+
+
 def evaluate_vs_cpu(
     checkpoint_path: Path,
     iso_path: str,
@@ -257,7 +283,9 @@ def evaluate_vs_cpu(
     temperature: float = 0.8,
     max_match_frames: int = 29400,
     menu_timeout_sec: float = 120.0,
-    gfx_backend: str = "",
+    gfx_backend: str = "Null",
+    emulation_speed: float = 0.0,
+    blocking_input: bool = True,
 ) -> Dict[str, Any]:
     """Launch Dolphin, play one full 4-stock match vs CPU, and return stock counts."""
     agent = LiveBCAgent(checkpoint_path=checkpoint_path, sample=sample, temperature=temperature)
@@ -271,7 +299,9 @@ def evaluate_vs_cpu(
         disable_audio=True,
         save_replays=False,
         gfx_backend=gfx_backend,
+        blocking_input=blocking_input,
     )
+    _patch_dolphin_speed_configs(Path(console._get_dolphin_config_path()), emulation_speed)
     controller_self = melee.Controller(console=console, port=port)
     controller_opp = melee.Controller(console=console, port=opponent_port)
 
@@ -280,6 +310,7 @@ def evaluate_vs_cpu(
     last_opp_stocks = 4
     match_frames = 0
     menu_start_time = time.monotonic()
+    match_start_wall: Optional[float] = None
 
     try:
         console.run(iso_path=str(iso_path))
@@ -290,6 +321,8 @@ def evaluate_vs_cpu(
                 "cpu_match_won": 0,
                 "cpu_match_frames": 0,
                 "cpu_eval_status": "connect_error",
+                "elapsed_sec": 0.0,
+                "effective_speed_x": 0.0,
             }
         if not controller_self.connect() or not controller_opp.connect():
             return {
@@ -298,6 +331,8 @@ def evaluate_vs_cpu(
                 "cpu_match_won": 0,
                 "cpu_match_frames": 0,
                 "cpu_eval_status": "controller_error",
+                "elapsed_sec": 0.0,
+                "effective_speed_x": 0.0,
             }
 
         while True:
@@ -310,6 +345,8 @@ def evaluate_vs_cpu(
                         "cpu_match_won": 0,
                         "cpu_match_frames": 0,
                         "cpu_eval_status": "menu_timeout",
+                        "elapsed_sec": round(time.monotonic() - menu_start_time, 2),
+                        "effective_speed_x": 0.0,
                     }
                 continue
 
@@ -321,6 +358,7 @@ def evaluate_vs_cpu(
                         last_self_stocks = 4
                         last_opp_stocks = 4
                         match_frames = 0
+                        match_start_wall = time.monotonic()
 
                     if getattr(gamestate, "frame", -123) >= -123:
                         last_self_stocks = int(gamestate.players[port].stock)
@@ -328,6 +366,7 @@ def evaluate_vs_cpu(
 
                     decoded = agent.step(gamestate, self_port=port, opp_port=opponent_port)
                     apply_action_to_controller(controller_self, decoded)
+                    controller_opp.flush()
                     match_frames += 1
 
                     if last_self_stocks <= 0 or last_opp_stocks <= 0 or match_frames >= max_match_frames:
@@ -335,6 +374,7 @@ def evaluate_vs_cpu(
                 else:
                     controller_self.release_all()
                     controller_self.flush()
+                    controller_opp.flush()
             else:
                 if in_match:
                     break
@@ -345,6 +385,8 @@ def evaluate_vs_cpu(
                         "cpu_match_won": 0,
                         "cpu_match_frames": 0,
                         "cpu_eval_status": "menu_timeout",
+                        "elapsed_sec": round(time.monotonic() - menu_start_time, 2),
+                        "effective_speed_x": 0.0,
                     }
 
                 melee.MenuHelper.menu_helper_simple(
@@ -377,6 +419,8 @@ def evaluate_vs_cpu(
         except Exception:
             pass
 
+    elapsed_sec = round(time.monotonic() - match_start_wall, 2) if match_start_wall is not None else 0.0
+    effective_speed_x = round((match_frames / 60.0) / max(elapsed_sec, 1e-6), 2) if match_frames > 0 else 0.0
     ended_normally = last_self_stocks <= 0 or last_opp_stocks <= 0
     return {
         "cpu_stocks_taken": max(0, 4 - last_opp_stocks),
@@ -384,6 +428,8 @@ def evaluate_vs_cpu(
         "cpu_match_won": int(last_opp_stocks <= 0 and last_self_stocks > 0),
         "cpu_match_frames": match_frames,
         "cpu_eval_status": "ok" if ended_normally else "timeout",
+        "elapsed_sec": elapsed_sec,
+        "effective_speed_x": effective_speed_x,
     }
 
 
@@ -483,6 +529,9 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--single-match", action="store_true")
+    parser.add_argument("--gfx-backend", type=str, default="Null")
+    parser.add_argument("--emulation-speed", type=float, default=0.0)
+    parser.add_argument("--blocking-input", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
     if args.dry_run:
@@ -501,6 +550,9 @@ def main() -> None:
             stage=args.stage,
             sample=args.sample,
             temperature=args.temperature,
+            gfx_backend=args.gfx_backend,
+            emulation_speed=args.emulation_speed,
+            blocking_input=args.blocking_input,
         )
         print("Single match result:", json.dumps(result))
     else:

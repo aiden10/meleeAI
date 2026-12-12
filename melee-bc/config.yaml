@@ -44,6 +44,7 @@ train:
 
 eval_live:
   enabled: true
+  eval_every_n_batches: 5
   iso_path: "C:\\Users\\aiden\\Documents\\Games\\Super Smash Bros. Melee (USA) (En,Ja) (Rev 2).ciso"
   dolphin_path: "C:\\Users\\aiden\\AppData\\Roaming\\Slippi Launcher\\netplay"
   port: 1
@@ -55,6 +56,9 @@ eval_live:
   temperature: 0.8
   max_match_frames: 29400
   menu_timeout_sec: 120.0
+  gfx_backend: ""
+  emulation_speed: 1.0
+  blocking_input: false
 
 paths:
   state_dir: state
