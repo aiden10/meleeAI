@@ -11,7 +11,7 @@ from src.constants import BUTTON_NAMES, CONT_DIM, CSTICK_CENTROIDS, MAIN_STICK_C
 
 
 class FrameEncoder(nn.Module):
-    """Embeds categorical IDs and concatenates with continuous features -> (B, K, 77)."""
+    """Embeds categorical IDs and concatenates with continuous features -> (B, L, 77)."""
 
     def __init__(
         self,
@@ -69,7 +69,7 @@ class MLPTrunk(nn.Module):
 
 
 class GRUTrunk(nn.Module):
-    """v2 swappable GRU trunk stub: (B, K, 77) -> (B, 256) (or sequence + hidden)."""
+    """v2 swappable GRU trunk: supports sequence-to-sequence training and live hidden-state carryover."""
 
     def __init__(
         self,
@@ -93,12 +93,13 @@ class GRUTrunk(nn.Module):
         x: torch.Tensor,
         hx: Optional[torch.Tensor] = None,
         return_hidden: bool = False,
+        return_seq: bool = False,
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         out, h_n = self.gru(x, hx)
-        last = out[:, -1, :]
+        feat = out if return_seq else out[:, -1, :]
         if return_hidden:
-            return last, h_n
-        return last
+            return feat, h_n
+        return feat
 
 
 class ControllerHead(nn.Module):
@@ -133,8 +134,18 @@ class MeleeBCModel(nn.Module):
         self_action: torch.Tensor,
         opp_action: torch.Tensor,
         stage_idx: torch.Tensor,
-    ) -> Dict[str, torch.Tensor]:
+        hx: Optional[torch.Tensor] = None,
+        return_hidden: bool = False,
+        return_seq: bool = False,
+    ) -> Dict[str, torch.Tensor] | Tuple[Dict[str, torch.Tensor], torch.Tensor]:
         encoded = self.encoder(cont, self_action, opp_action, stage_idx)
+        if isinstance(self.trunk, GRUTrunk):
+            trunk_out = self.trunk(encoded, hx=hx, return_hidden=return_hidden, return_seq=return_seq)
+            if return_hidden:
+                feat, h_n = trunk_out  # type: ignore[misc]
+                return self.head(feat), h_n
+            return self.head(trunk_out)  # type: ignore[arg-type]
+
         feat = self.trunk(encoded)
         return self.head(feat)
 

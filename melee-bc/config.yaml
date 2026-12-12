@@ -17,8 +17,9 @@ ingest:
   val_chunk_size: 50
 
 model:
-  trunk: mlp
+  trunk: gru
   context_frames: 8
+  seq_len: 64
   dropout: 0.1
   self_action_vocab: 400
   self_action_emb_dim: 32
@@ -29,7 +30,9 @@ model:
 
 train:
   batch_size: 512
+  gru_batch_size: 64
   epochs_per_batch: 2
+  max_steps_per_batch: 300
   lr: 3.0e-4
   weight_decay: 1.0e-4
   grad_clip_norm: 1.0
@@ -38,6 +41,20 @@ train:
     cstick: 0.5
     buttons: 1.5
   num_workers: 0
+
+eval_live:
+  enabled: true
+  iso_path: "C:\\Users\\aiden\\Documents\\Games\\Super Smash Bros. Melee (USA) (En,Ja) (Rev 2).ciso"
+  dolphin_path: "C:\\Users\\aiden\\AppData\\Roaming\\Slippi Launcher\\netplay"
+  port: 1
+  opponent_port: 2
+  cpu_level: 3
+  opponent_char: MARTH
+  stage: BATTLEFIELD
+  sample: true
+  temperature: 0.8
+  max_match_frames: 29400
+  menu_timeout_sec: 120.0
 
 paths:
   state_dir: state

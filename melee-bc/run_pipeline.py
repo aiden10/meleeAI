@@ -1,4 +1,4 @@
-"""Incremental BC pipeline: manifest -> val ingestion -> batch ingest/train/eval -> checkpoint."""
+"""Incremental BC pipeline: manifest -> val ingestion -> batch ingest/train/eval/CPU match -> checkpoint."""
 
 from __future__ import annotations
 
@@ -6,16 +6,18 @@ import argparse
 import csv
 import json
 import math
+import subprocess
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import torch
 
-from src.dataset import create_dataloader
+from src.dataset import MeleeSequenceStore, create_dataloader
+from src.eval_live import evaluate_vs_cpu
 from src.ingest import ingest_batch
 from src.manifest import atomic_write_json, build_manifest, load_config, resolve_project_paths
 from src.model import build_model
-from src.train import evaluate, load_checkpoint, save_checkpoint, train_epochs
+from src.train import evaluate, evaluate_gru, load_checkpoint, save_checkpoint, train_epochs, train_gru_steps
 
 METRICS_HEADER = [
     "batch_id",
@@ -30,6 +32,11 @@ METRICS_HEADER = [
     "val_main_acc_all",
     "val_main_acc_non_neutral",
     "val_button_macro_f1",
+    "cpu_stocks_taken",
+    "cpu_stocks_lost",
+    "cpu_match_won",
+    "cpu_match_frames",
+    "cpu_eval_status",
 ]
 
 
@@ -57,7 +64,40 @@ def _append_metrics_row(csv_path: Path, row: Dict[str, Any]) -> None:
         writer.writerow({k: row[k] for k in METRICS_HEADER})
 
 
-def run_pipeline(config_path: Path, max_batches: int | None = None) -> None:
+def _git_commit_progress(project_root: Path, message: str) -> None:
+    repo_root = project_root.parent
+    try:
+        subprocess.run(
+            ["git", "add", "melee-bc/state/metrics.csv", "melee-bc/state/progress.json"],
+            cwd=str(repo_root),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        diff = subprocess.run(
+            ["git", "diff", "--cached", "--quiet"],
+            cwd=str(repo_root),
+            capture_output=True,
+        )
+        if diff.returncode == 0:
+            return
+        subprocess.run(
+            ["git", "commit", "-m", message],
+            cwd=str(repo_root),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(f"Git committed: {message}")
+    except Exception as exc:
+        print(f"Warning: git commit failed ({exc})")
+
+
+def run_pipeline(
+    config_path: Path,
+    max_batches: Optional[int] = None,
+    commit_every: Optional[int] = None,
+) -> None:
     config = load_config(config_path)
     project_root = config_path.parent
     paths = resolve_project_paths(config, project_root)
@@ -121,26 +161,38 @@ def run_pipeline(config_path: Path, max_batches: int | None = None) -> None:
     if not val_shard_paths:
         raise RuntimeError("No validation shards available after validation ingestion.")
 
+    trunk_type = str(config["model"].get("trunk", "mlp")).lower()
     context_frames = int(config["model"]["context_frames"])
+    seq_len = int(config["model"].get("seq_len", 64))
     train_bsz = int(config["train"]["batch_size"])
     epochs_per_batch = int(config["train"]["epochs_per_batch"])
     num_workers = int(config["train"]["num_workers"])
     pin_mem = device.type == "cuda"
 
-    val_loader = create_dataloader(
-        val_shard_paths,
-        context_frames=context_frames,
-        batch_size=train_bsz,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_mem,
-    )
-    val_frames = len(val_loader.dataset)  # type: ignore[arg-type]
+    val_store: Optional[MeleeSequenceStore] = None
+    val_loader = None
+    if trunk_type == "gru":
+        val_store = MeleeSequenceStore(val_shard_paths, seq_len=seq_len)
+        val_frames = val_store.non_overlapping_frames
+    else:
+        val_loader = create_dataloader(
+            val_shard_paths,
+            context_frames=context_frames,
+            batch_size=train_bsz,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=pin_mem,
+        )
+        val_frames = len(val_loader.dataset)  # type: ignore[arg-type]
 
     # Phase 2: Incremental train batch loop
     train_files: List[str] = manifest["train_files"]
     ingest_bsz = int(config["ingest"]["batch_size"])
     metrics_csv = paths["state_dir"] / "metrics.csv"
+    eval_live_cfg = config.get("eval_live", {})
+    eval_live_enabled = bool(eval_live_cfg.get("enabled", False))
+    uncommitted_batches = 0
+    last_batch_id: Optional[int] = None
 
     while int(progress["next_train_idx"]) < len(train_files):
         batch_id = int(progress["completed_batches"])
@@ -160,38 +212,51 @@ def run_pipeline(config_path: Path, max_batches: int | None = None) -> None:
                 atomic_write_json(progress_path, progress)
                 continue
 
-        train_shard_paths = sorted(paths["train_shards_dir"].glob("batch_*.pt"))
-        train_loader = create_dataloader(
-            train_shard_paths,
-            context_frames=context_frames,
-            batch_size=train_bsz,
-            shuffle=True,
-            num_workers=num_workers,
-            pin_memory=pin_mem,
-        )
-        train_frames = len(train_loader.dataset)  # type: ignore[arg-type]
+        # Select ONLY shards up to batch_id so reused shards remain strictly incremental
+        train_shard_paths = [
+            paths["train_shards_dir"] / f"batch_{i:04d}.pt"
+            for i in range(batch_id + 1)
+            if (paths["train_shards_dir"] / f"batch_{i:04d}.pt").exists()
+        ]
 
-        train_metrics = train_epochs(
-            model=model,
-            optimizer=optimizer,
-            loader=train_loader,
-            device=device,
-            epochs=epochs_per_batch,
-            config=config,
-            scaler=scaler,
-        )
-        val_metrics = evaluate(model=model, loader=val_loader, device=device, config=config)
+        if trunk_type == "gru":
+            train_store = MeleeSequenceStore(train_shard_paths, seq_len=seq_len)
+            train_frames = train_store.total_frames
+            train_metrics = train_gru_steps(
+                model=model,
+                optimizer=optimizer,
+                store=train_store,
+                device=device,
+                config=config,
+                scaler=scaler,
+            )
+            assert val_store is not None
+            val_metrics = evaluate_gru(model=model, store=val_store, device=device, config=config)
+            del train_store
+        else:
+            train_loader = create_dataloader(
+                train_shard_paths,
+                context_frames=context_frames,
+                batch_size=train_bsz,
+                shuffle=True,
+                num_workers=num_workers,
+                pin_memory=pin_mem,
+            )
+            train_frames = len(train_loader.dataset)  # type: ignore[arg-type]
+            train_metrics = train_epochs(
+                model=model,
+                optimizer=optimizer,
+                loader=train_loader,
+                device=device,
+                epochs=epochs_per_batch,
+                config=config,
+                scaler=scaler,
+            )
+            assert val_loader is not None
+            val_metrics = evaluate(model=model, loader=val_loader, device=device, config=config)
+            del train_loader
 
         next_train_idx = t_start + len(batch_files)
-        row = {
-            "batch_id": batch_id,
-            "next_train_idx": next_train_idx,
-            "train_frames": train_frames,
-            "val_frames": val_frames,
-            **train_metrics,
-            **val_metrics,
-        }
-        _append_metrics_row(metrics_csv, row)
 
         best_val = float(progress.get("best_val_loss", float("inf")))
         if math.isnan(best_val) or val_metrics["val_loss_total"] < best_val:
@@ -214,6 +279,41 @@ def run_pipeline(config_path: Path, max_batches: int | None = None) -> None:
             config=config,
             extra={"batch_id": batch_id, "progress": progress},
         )
+
+        if eval_live_enabled:
+            cpu_metrics = evaluate_vs_cpu(
+                checkpoint_path=latest_ckpt,
+                iso_path=str(eval_live_cfg["iso_path"]),
+                dolphin_path=str(eval_live_cfg["dolphin_path"]),
+                port=int(eval_live_cfg.get("port", 1)),
+                opponent_port=int(eval_live_cfg.get("opponent_port", 2)),
+                cpu_level=int(eval_live_cfg.get("cpu_level", 3)),
+                opponent_char=str(eval_live_cfg.get("opponent_char", "MARTH")),
+                stage=str(eval_live_cfg.get("stage", "BATTLEFIELD")),
+                sample=bool(eval_live_cfg.get("sample", True)),
+                temperature=float(eval_live_cfg.get("temperature", 0.8)),
+                max_match_frames=int(eval_live_cfg.get("max_match_frames", 29400)),
+                menu_timeout_sec=float(eval_live_cfg.get("menu_timeout_sec", 120.0)),
+            )
+        else:
+            cpu_metrics = {
+                "cpu_stocks_taken": 0,
+                "cpu_stocks_lost": 0,
+                "cpu_match_won": 0,
+                "cpu_match_frames": 0,
+                "cpu_eval_status": "skipped",
+            }
+
+        row = {
+            "batch_id": batch_id,
+            "next_train_idx": next_train_idx,
+            "train_frames": train_frames,
+            "val_frames": val_frames,
+            **train_metrics,
+            **val_metrics,
+            **cpu_metrics,
+        }
+        _append_metrics_row(metrics_csv, row)
         atomic_write_json(progress_path, progress)
 
         print(
@@ -222,16 +322,27 @@ def run_pipeline(config_path: Path, max_batches: int | None = None) -> None:
             f"val_loss={val_metrics['val_loss_total']:.4f} | "
             f"val_main_acc_nn={val_metrics['val_main_acc_non_neutral']:.4f} | "
             f"val_btn_f1={val_metrics['val_button_macro_f1']:.4f} | "
-            f"best_val={progress['best_val_loss']:.4f}"
+            f"cpu_stocks={cpu_metrics['cpu_stocks_taken']}-{cpu_metrics['cpu_stocks_lost']} "
+            f"({cpu_metrics['cpu_eval_status']}, {cpu_metrics['cpu_match_frames']}f)"
         )
+
+        uncommitted_batches += 1
+        last_batch_id = batch_id
+        if commit_every is not None and commit_every > 0 and uncommitted_batches >= commit_every:
+            _git_commit_progress(project_root, f"Record GRU training metrics through batch {batch_id:04d}")
+            uncommitted_batches = 0
+
+    if commit_every is not None and commit_every > 0 and uncommitted_batches > 0 and last_batch_id is not None:
+        _git_commit_progress(project_root, f"Record GRU training metrics through batch {last_batch_id:04d}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run incremental Melee BC training pipeline.")
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parent / "config.yaml")
     parser.add_argument("--max-batches", type=int, default=None)
+    parser.add_argument("--commit-every", type=int, default=None)
     args = parser.parse_args()
-    run_pipeline(args.config.resolve(), max_batches=args.max_batches)
+    run_pipeline(args.config.resolve(), max_batches=args.max_batches, commit_every=args.commit_every)
 
 
 if __name__ == "__main__":

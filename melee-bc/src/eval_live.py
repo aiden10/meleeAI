@@ -1,8 +1,10 @@
-"""Live Dolphin / libmelee inference bridge + self-contained dry-run verification."""
+"""Live Dolphin / libmelee inference bridge, single-match CPU evaluator, and dry-run test."""
 
 from __future__ import annotations
 
 import argparse
+import json
+import time
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,13 +14,13 @@ import melee
 import numpy as np
 import torch
 
-from src.constants import BUTTON_NAMES, CHARACTER_INFO, STAGE_INFO, build_stage_maps
+from src.constants import CHARACTER_INFO, STAGE_INFO, build_stage_maps
 from src.encoding import decode_controller, encode_libmelee_frame
 from src.model import build_model
 
 
 class LiveBCAgent:
-    """Maintains K-frame context window and finite-diff velocity state for live play."""
+    """Maintains K-frame context window (MLP) or hidden state (GRU) for live play."""
 
     def __init__(
         self,
@@ -40,16 +42,19 @@ class LiveBCAgent:
         self.max_jumps = int(self.char_info["max_jumps"])  # type: ignore[arg-type]
         self.stage_maps = build_stage_maps(self.config["stages"])
         self.context_frames = int(self.config["model"]["context_frames"])
+        self.is_gru = str(self.config["model"].get("trunk", "mlp")).lower() == "gru"
 
         self.sample = bool(sample)
         self.temperature = max(float(temperature), 1e-4)
 
         self.frame_buffer: Deque[Tuple[np.ndarray, int, int, int]] = deque(maxlen=self.context_frames)
+        self.hidden: Optional[torch.Tensor] = None
         self.prev_self_pos: Optional[Tuple[float, float]] = None
         self.prev_opp_pos: Optional[Tuple[float, float]] = None
 
     def reset(self) -> None:
         self.frame_buffer.clear()
+        self.hidden = None
         self.prev_self_pos = None
         self.prev_opp_pos = None
 
@@ -70,23 +75,38 @@ class LiveBCAgent:
         )
         self.prev_self_pos = (float(me.x), float(me.y))
         self.prev_opp_pos = (float(opp.x), float(opp.y))
-        self.frame_buffer.append(frame_tuple)
 
-        frames_list = list(self.frame_buffer)
-        while len(frames_list) < self.context_frames:
-            frames_list.insert(0, frames_list[0])
+        if self.is_gru:
+            cont_t = torch.from_numpy(frame_tuple[0]).view(1, 1, -1).to(self.device)
+            self_act_t = torch.tensor([[frame_tuple[1]]], dtype=torch.long, device=self.device)
+            opp_act_t = torch.tensor([[frame_tuple[2]]], dtype=torch.long, device=self.device)
+            stage_t = torch.tensor([[frame_tuple[3]]], dtype=torch.long, device=self.device)
+            outputs, self.hidden = self.model(
+                cont_t,
+                self_act_t,
+                opp_act_t,
+                stage_t,
+                hx=self.hidden,
+                return_hidden=True,
+                return_seq=False,
+            )
+        else:
+            self.frame_buffer.append(frame_tuple)
+            frames_list = list(self.frame_buffer)
+            while len(frames_list) < self.context_frames:
+                frames_list.insert(0, frames_list[0])
 
-        cont_np = np.stack([f[0] for f in frames_list], axis=0)
-        self_act_np = np.array([f[1] for f in frames_list], dtype=np.int64)
-        opp_act_np = np.array([f[2] for f in frames_list], dtype=np.int64)
-        stage_np = np.array([f[3] for f in frames_list], dtype=np.int64)
+            cont_np = np.stack([f[0] for f in frames_list], axis=0)
+            self_act_np = np.array([f[1] for f in frames_list], dtype=np.int64)
+            opp_act_np = np.array([f[2] for f in frames_list], dtype=np.int64)
+            stage_np = np.array([f[3] for f in frames_list], dtype=np.int64)
 
-        cont_t = torch.from_numpy(cont_np).unsqueeze(0).to(self.device)
-        self_act_t = torch.from_numpy(self_act_np).unsqueeze(0).to(self.device)
-        opp_act_t = torch.from_numpy(opp_act_np).unsqueeze(0).to(self.device)
-        stage_t = torch.from_numpy(stage_np).unsqueeze(0).to(self.device)
+            cont_t = torch.from_numpy(cont_np).unsqueeze(0).to(self.device)
+            self_act_t = torch.from_numpy(self_act_np).unsqueeze(0).to(self.device)
+            opp_act_t = torch.from_numpy(opp_act_np).unsqueeze(0).to(self.device)
+            stage_t = torch.from_numpy(stage_np).unsqueeze(0).to(self.device)
+            outputs = self.model(cont_t, self_act_t, opp_act_t, stage_t)
 
-        outputs = self.model(cont_t, self_act_t, opp_act_t, stage_t)
         main_logits = outputs["main_logits"][0]
         cstick_logits = outputs["cstick_logits"][0]
         button_logits = outputs["button_logits"][0]
@@ -224,6 +244,149 @@ def _resolve_enum_by_name(enum_cls: Any, name: str) -> Any:
     return getattr(enum_cls, key)
 
 
+def evaluate_vs_cpu(
+    checkpoint_path: Path,
+    iso_path: str,
+    dolphin_path: str = r"C:\Users\aiden\AppData\Roaming\Slippi Launcher\netplay",
+    port: int = 1,
+    opponent_port: int = 2,
+    cpu_level: int = 3,
+    opponent_char: str = "MARTH",
+    stage: str = "BATTLEFIELD",
+    sample: bool = True,
+    temperature: float = 0.8,
+    max_match_frames: int = 29400,
+    menu_timeout_sec: float = 120.0,
+    gfx_backend: str = "",
+) -> Dict[str, Any]:
+    """Launch Dolphin, play one full 4-stock match vs CPU, and return stock counts."""
+    agent = LiveBCAgent(checkpoint_path=checkpoint_path, sample=sample, temperature=temperature)
+    self_char = getattr(melee.Character, str(agent.char_info["libmelee_name"]))
+    opp_char = _resolve_enum_by_name(melee.Character, opponent_char)
+    stage_enum = _resolve_enum_by_name(melee.Stage, stage)
+
+    console = melee.Console(
+        path=str(dolphin_path),
+        fullscreen=False,
+        disable_audio=True,
+        save_replays=False,
+        gfx_backend=gfx_backend,
+    )
+    controller_self = melee.Controller(console=console, port=port)
+    controller_opp = melee.Controller(console=console, port=opponent_port)
+
+    in_match = False
+    last_self_stocks = 4
+    last_opp_stocks = 4
+    match_frames = 0
+    menu_start_time = time.monotonic()
+
+    try:
+        console.run(iso_path=str(iso_path))
+        if not console.connect():
+            return {
+                "cpu_stocks_taken": 0,
+                "cpu_stocks_lost": 0,
+                "cpu_match_won": 0,
+                "cpu_match_frames": 0,
+                "cpu_eval_status": "connect_error",
+            }
+        if not controller_self.connect() or not controller_opp.connect():
+            return {
+                "cpu_stocks_taken": 0,
+                "cpu_stocks_lost": 0,
+                "cpu_match_won": 0,
+                "cpu_match_frames": 0,
+                "cpu_eval_status": "controller_error",
+            }
+
+        while True:
+            gamestate = console.step()
+            if gamestate is None:
+                if not in_match and (time.monotonic() - menu_start_time) > menu_timeout_sec:
+                    return {
+                        "cpu_stocks_taken": 0,
+                        "cpu_stocks_lost": 0,
+                        "cpu_match_won": 0,
+                        "cpu_match_frames": 0,
+                        "cpu_eval_status": "menu_timeout",
+                    }
+                continue
+
+            if gamestate.menu_state in (melee.Menu.IN_GAME, melee.Menu.SUDDEN_DEATH):
+                if port in gamestate.players and opponent_port in gamestate.players:
+                    if not in_match:
+                        agent.reset()
+                        in_match = True
+                        last_self_stocks = 4
+                        last_opp_stocks = 4
+                        match_frames = 0
+
+                    if getattr(gamestate, "frame", -123) >= -123:
+                        last_self_stocks = int(gamestate.players[port].stock)
+                        last_opp_stocks = int(gamestate.players[opponent_port].stock)
+
+                    decoded = agent.step(gamestate, self_port=port, opp_port=opponent_port)
+                    apply_action_to_controller(controller_self, decoded)
+                    match_frames += 1
+
+                    if last_self_stocks <= 0 or last_opp_stocks <= 0 or match_frames >= max_match_frames:
+                        break
+                else:
+                    controller_self.release_all()
+                    controller_self.flush()
+            else:
+                if in_match:
+                    break
+                if (time.monotonic() - menu_start_time) > menu_timeout_sec:
+                    return {
+                        "cpu_stocks_taken": 0,
+                        "cpu_stocks_lost": 0,
+                        "cpu_match_won": 0,
+                        "cpu_match_frames": 0,
+                        "cpu_eval_status": "menu_timeout",
+                    }
+
+                melee.MenuHelper.menu_helper_simple(
+                    gamestate,
+                    controller_self,
+                    self_char,
+                    stage_enum,
+                    connect_code="",
+                    cpu_level=0,
+                    costume=0,
+                    autostart=True,
+                    swag=False,
+                )
+                melee.MenuHelper.menu_helper_simple(
+                    gamestate,
+                    controller_opp,
+                    opp_char,
+                    stage_enum,
+                    connect_code="",
+                    cpu_level=cpu_level,
+                    costume=1,
+                    autostart=False,
+                    swag=False,
+                )
+                controller_self.flush()
+                controller_opp.flush()
+    finally:
+        try:
+            console.stop()
+        except Exception:
+            pass
+
+    ended_normally = last_self_stocks <= 0 or last_opp_stocks <= 0
+    return {
+        "cpu_stocks_taken": max(0, 4 - last_opp_stocks),
+        "cpu_stocks_lost": max(0, 4 - last_self_stocks),
+        "cpu_match_won": int(last_opp_stocks <= 0 and last_self_stocks > 0),
+        "cpu_match_frames": match_frames,
+        "cpu_eval_status": "ok" if ended_normally else "timeout",
+    }
+
+
 def run_live(args: argparse.Namespace) -> None:
     agent = LiveBCAgent(
         checkpoint_path=args.checkpoint,
@@ -251,47 +414,55 @@ def run_live(args: argparse.Namespace) -> None:
         raise RuntimeError(f"Failed to connect CPU controller on port {args.opponent_port}.")
 
     in_match = False
-    while True:
-        gamestate = console.step()
-        if gamestate is None:
-            continue
+    try:
+        while True:
+            gamestate = console.step()
+            if gamestate is None:
+                continue
 
-        if gamestate.menu_state in (melee.Menu.IN_GAME, melee.Menu.SUDDEN_DEATH):
-            if not in_match:
-                agent.reset()
-                in_match = True
-            if args.port in gamestate.players and args.opponent_port in gamestate.players:
-                decoded = agent.step(gamestate, self_port=args.port, opp_port=args.opponent_port)
-                apply_action_to_controller(controller_self, decoded)
+            if gamestate.menu_state in (melee.Menu.IN_GAME, melee.Menu.SUDDEN_DEATH):
+                if not in_match:
+                    agent.reset()
+                    in_match = True
+                if args.port in gamestate.players and args.opponent_port in gamestate.players:
+                    decoded = agent.step(gamestate, self_port=args.port, opp_port=args.opponent_port)
+                    apply_action_to_controller(controller_self, decoded)
+                else:
+                    controller_self.release_all()
+                    controller_self.flush()
             else:
-                controller_self.release_all()
-                controller_self.flush()
-        else:
-            if in_match:
-                agent.reset()
-                in_match = False
+                if in_match:
+                    agent.reset()
+                    in_match = False
 
-            melee.MenuHelper.menu_helper_simple(
-                gamestate,
-                controller_self,
-                self_char,
-                stage_enum,
-                connect_code="",
-                costume=0,
-                autostart=True,
-                swag=False,
-            )
-            melee.MenuHelper.menu_helper_simple(
-                gamestate,
-                controller_opp,
-                opp_char,
-                stage_enum,
-                connect_code="",
-                cpu_level=args.cpu_level,
-                costume=1,
-                autostart=True,
-                swag=False,
-            )
+                melee.MenuHelper.menu_helper_simple(
+                    gamestate,
+                    controller_self,
+                    self_char,
+                    stage_enum,
+                    connect_code="",
+                    costume=0,
+                    autostart=True,
+                    swag=False,
+                )
+                melee.MenuHelper.menu_helper_simple(
+                    gamestate,
+                    controller_opp,
+                    opp_char,
+                    stage_enum,
+                    connect_code="",
+                    cpu_level=args.cpu_level,
+                    costume=1,
+                    autostart=False,
+                    swag=False,
+                )
+                controller_self.flush()
+                controller_opp.flush()
+    finally:
+        try:
+            console.stop()
+        except Exception:
+            pass
 
 
 def main() -> None:
@@ -311,10 +482,27 @@ def main() -> None:
     parser.add_argument("--sample", action="store_true")
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--single-match", action="store_true")
     args = parser.parse_args()
 
     if args.dry_run:
         run_dry_run(args.checkpoint, sample=args.sample, temperature=args.temperature)
+    elif args.single_match:
+        if not args.iso_path:
+            raise SystemExit("--single-match requires --iso-path")
+        result = evaluate_vs_cpu(
+            checkpoint_path=args.checkpoint,
+            iso_path=args.iso_path,
+            dolphin_path=args.dolphin_path,
+            port=args.port,
+            opponent_port=args.opponent_port,
+            cpu_level=args.cpu_level,
+            opponent_char=args.opponent_char,
+            stage=args.stage,
+            sample=args.sample,
+            temperature=args.temperature,
+        )
+        print("Single match result:", json.dumps(result))
     else:
         run_live(args)
 
