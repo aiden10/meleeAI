@@ -2,7 +2,7 @@
   "val_ingested": true,
   "val_next_idx": 264,
   "val_shards_count": 6,
-  "next_train_idx": 0,
-  "completed_batches": 0,
-  "best_val_loss": Infinity
+  "next_train_idx": 50,
+  "completed_batches": 1,
+  "best_val_loss": 1.9737879779276586
 }

@@ -1,0 +1,2 @@
+batch_id,next_train_idx,train_frames,val_frames,train_loss_total,val_loss_total,val_loss_main,val_loss_cstick,val_loss_buttons,val_main_acc_all,val_main_acc_non_neutral,val_button_macro_f1,cpu_stocks_taken,cpu_stocks_lost,cpu_match_won,cpu_match_frames,cpu_eval_status
+0,50,470010,2269824,2.2020337172349294,1.9737879779276586,1.6274722432791733,0.15977532023612614,0.17761871458000725,0.4753769455252918,0.3414723360492793,0.17063605785369873,2,4,0,27211,ok
