@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import time
 from collections import deque
@@ -398,6 +399,67 @@ def _patch_dolphin_speed_configs(dolphin_config_dir: Path, emulation_speed: floa
         gfx_cp.write(f)
 
 
+def _safe_stop_console(console: Any) -> None:
+    """Kill Dolphin BEFORE slippstream shutdown so worker.join() never deadlocks on a full queue."""
+    proc = getattr(console, "_process", None)
+    if proc is not None:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        console._process = None
+
+    ss = getattr(console, "_slippstream", None)
+    if ss is not None:
+        worker = getattr(ss, "_worker", None)
+        if worker is not None:
+            try:
+                if hasattr(ss, "_shutdown"):
+                    ss._shutdown.set()
+                worker.join(timeout=2.0)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(timeout=2.0)
+            except Exception:
+                pass
+            ss._worker = None
+        buf = getattr(ss, "_buffer", None)
+        if buf is not None:
+            try:
+                buf.close()
+            except Exception:
+                pass
+        ss.running = False
+    else:
+        try:
+            console.stop()
+        except Exception:
+            pass
+
+    temp_dir = getattr(console, "temp_dir", None)
+    if temp_dir:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        console.temp_dir = None
+
+
+def _opp_css_ready(gamestate: Any, opponent_port: int, opp_char: Any, cpu_level: int) -> bool:
+    """Ensure opponent port finishes picking character and CPU level before port 1 presses START."""
+    if gamestate.menu_state not in (melee.Menu.CHARACTER_SELECT, melee.Menu.SLIPPI_ONLINE_CSS):
+        return True
+    opp_state = gamestate.players.get(opponent_port)
+    if opp_state is None:
+        return False
+    if getattr(opp_state, "character", None) != opp_char:
+        return False
+    if cpu_level > 0:
+        if int(getattr(opp_state, "cpu_level", 0)) != int(cpu_level):
+            return False
+        if bool(getattr(opp_state, "is_holding_cpu_slider", False)):
+            return False
+    return True
+
+
 def _empty_match_result(status: str, stage: str = "", elapsed_sec: float = 0.0) -> Dict[str, Any]:
     return {
         "stage": stage,
@@ -435,6 +497,7 @@ def _build_wsl_common_args(
     emulation_speed: float,
     use_exi_inputs: bool,
     enable_ffw: bool,
+    slippi_port: int = 51441,
 ) -> List[str]:
     ckpt_wsl = _win_to_wsl_path(str(checkpoint_path.resolve()))
     iso_wsl = _win_to_wsl_path(iso_path)
@@ -474,6 +537,8 @@ def _build_wsl_common_args(
         "Null",
         "--emulation-speed",
         str(emulation_speed),
+        "--slippi-port",
+        str(slippi_port),
         "--sample" if sample else "--no-sample",
         "--sample-cstick" if sample_cstick else "--no-sample-cstick",
     ]
@@ -510,6 +575,7 @@ def _evaluate_vs_cpu_via_wsl(
     emulation_speed: float,
     use_exi_inputs: bool,
     enable_ffw: bool,
+    slippi_port: int = 51441,
 ) -> Dict[str, Any]:
     """Dispatch single-match CPU evaluation to WSL2 running vladfi1 ExiAI Dolphin."""
     project_root_wsl = _win_to_wsl_path(str(Path(__file__).resolve().parent.parent))
@@ -533,16 +599,25 @@ def _evaluate_vs_cpu_via_wsl(
         emulation_speed=emulation_speed,
         use_exi_inputs=use_exi_inputs,
         enable_ffw=enable_ffw,
+        slippi_port=slippi_port,
     )
     py_args.append("--single-match")
 
     quoted_args = " ".join(shlex.quote(a) for a in py_args)
     bash_cmd = f"cd {shlex.quote(project_root_wsl)} && {wsl_python} {quoted_args}"
-    proc = subprocess.run(
-        ["wsl", "-d", wsl_distro, "--", "bash", "-lc", bash_cmd],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["wsl", "-d", wsl_distro, "--", "bash", "-lc", bash_cmd],
+            capture_output=True,
+            text=True,
+            timeout=150,
+        )
+    except subprocess.TimeoutExpired:
+        subprocess.run(
+            ["wsl", "-d", wsl_distro, "--", "bash", "-lc", "pkill -f AppRun.wrapped || true"],
+            capture_output=True,
+        )
+        return _empty_match_result("wsl_timeout", stage=stage)
 
     for line in reversed(proc.stdout.splitlines()):
         marker = "Single match result:"
@@ -581,6 +656,7 @@ def evaluate_vs_cpu(
     wsl_distro: str = "Ubuntu",
     wsl_python: str = "~/melee-bc-venv/bin/python",
     wsl_dolphin_path: str = "~/slippi-exiai/squashfs-root/AppRun",
+    slippi_port: int = 51441,
     agent: Optional[LiveBCAgent] = None,
 ) -> Dict[str, Any]:
     """Launch Dolphin (locally or via WSL2 ExiAI), play one 4-stock match vs CPU, and return detailed stats."""
@@ -607,6 +683,7 @@ def evaluate_vs_cpu(
             emulation_speed=emulation_speed,
             use_exi_inputs=use_exi_inputs,
             enable_ffw=enable_ffw,
+            slippi_port=slippi_port,
         )
 
     if agent is None:
@@ -630,6 +707,7 @@ def evaluate_vs_cpu(
     init_params = inspect.signature(melee.Console.__init__).parameters
     console_kwargs: Dict[str, Any] = {
         "path": resolved_dolphin,
+        "slippi_port": int(slippi_port),
         "fullscreen": False,
         "disable_audio": True,
         "save_replays": False,
@@ -762,6 +840,7 @@ def evaluate_vs_cpu(
                 if (time.monotonic() - menu_start_time) > menu_timeout_sec:
                     return _empty_match_result("menu_timeout", stage=stage, elapsed_sec=time.monotonic() - menu_start_time)
 
+                opp_ready = _opp_css_ready(gamestate, opponent_port, opp_char, cpu_level)
                 _call_menu_helper(
                     mh_self,
                     gamestate,
@@ -770,7 +849,7 @@ def evaluate_vs_cpu(
                     stage_enum,
                     cpu_level=0,
                     costume=0,
-                    autostart=True,
+                    autostart=opp_ready,
                 )
                 _call_menu_helper(
                     mh_opp,
@@ -785,10 +864,7 @@ def evaluate_vs_cpu(
                 controller_self.flush()
                 controller_opp.flush()
     finally:
-        try:
-            console.stop()
-        except Exception:
-            pass
+        _safe_stop_console(console)
 
     elapsed_sec = round(time.monotonic() - match_start_wall, 2) if match_start_wall is not None else 0.0
     effective_speed_x = round((match_frames / 60.0) / max(elapsed_sec, 1e-6), 2) if match_frames > 0 else 0.0
@@ -838,86 +914,52 @@ def evaluate_benchmark(
     wsl_python: str = "~/melee-bc-venv/bin/python",
     wsl_dolphin_path: str = "~/slippi-exiai/squashfs-root/AppRun",
 ) -> Dict[str, Any]:
-    """Run num_matches across stages and return averaged gameplay metrics + per-match results."""
+    """Run num_matches across stages (each in a clean process when via WSL) and return averaged metrics."""
     stage_list = list(stages) if stages else ["BATTLEFIELD"]
-    if os.name == "nt" and backend == "wsl_exiai":
-        project_root_wsl = _win_to_wsl_path(str(Path(__file__).resolve().parent.parent))
-        py_args = _build_wsl_common_args(
-            checkpoint_path=checkpoint_path,
-            iso_path=iso_path,
-            wsl_dolphin_path=wsl_dolphin_path,
-            port=port,
-            opponent_port=opponent_port,
-            cpu_level=cpu_level,
-            opponent_char=opponent_char,
-            stage=stage_list[0],
-            sample=sample,
-            sample_cstick=sample_cstick,
-            temperature=temperature,
-            button_threshold=button_threshold,
-            shield_threshold=shield_threshold,
-            gru_window_mode=gru_window_mode,
-            max_match_frames=max_match_frames,
-            menu_timeout_sec=menu_timeout_sec,
-            emulation_speed=emulation_speed,
-            use_exi_inputs=use_exi_inputs,
-            enable_ffw=enable_ffw,
-        )
-        py_args.extend(["--benchmark", "--num-matches", str(num_matches), "--benchmark-stages", *stage_list])
-        quoted_args = " ".join(shlex.quote(a) for a in py_args)
-        bash_cmd = f"cd {shlex.quote(project_root_wsl)} && {wsl_python} {quoted_args}"
-        proc = subprocess.run(
-            ["wsl", "-d", wsl_distro, "--", "bash", "-lc", bash_cmd],
-            capture_output=True,
-            text=True,
-        )
-        for line in proc.stdout.splitlines():
-            if line.startswith("Match "):
-                print(line)
-        for line in reversed(proc.stdout.splitlines()):
-            marker = "Benchmark result:"
-            if marker in line:
-                return json.loads(line.split(marker, 1)[1].strip())
-        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-5:]
-        raise RuntimeError(f"WSL benchmark failed (rc={proc.returncode}): {' | '.join(err_tail)}")
-
-    agent = LiveBCAgent(
-        checkpoint_path=checkpoint_path,
-        sample=sample,
-        sample_cstick=sample_cstick,
-        temperature=temperature,
-        button_threshold=button_threshold,
-        shield_threshold=shield_threshold,
-        gru_window_mode=gru_window_mode,
-    )
     matches: List[Dict[str, Any]] = []
+    use_wsl = os.name == "nt" and backend == "wsl_exiai"
+
+    if gru_window_mode is None:
+        ckpt_meta = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        mcfg = ckpt_meta["config"]["model"]
+        effective_window_mode = bool(str(mcfg.get("trunk", "mlp")).lower() == "gru" and not mcfg.get("stateful_bptt", False))
+    else:
+        effective_window_mode = bool(gru_window_mode)
+
     for i in range(int(num_matches)):
         st = stage_list[i % len(stage_list)]
-        res = evaluate_vs_cpu(
-            checkpoint_path=checkpoint_path,
-            iso_path=iso_path,
-            dolphin_path=dolphin_path,
-            port=port,
-            opponent_port=opponent_port,
-            cpu_level=cpu_level,
-            opponent_char=opponent_char,
-            stage=st,
-            sample=sample,
-            sample_cstick=sample_cstick,
-            temperature=temperature,
-            button_threshold=button_threshold,
-            shield_threshold=shield_threshold,
-            gru_window_mode=gru_window_mode,
-            max_match_frames=max_match_frames,
-            menu_timeout_sec=menu_timeout_sec,
-            gfx_backend=gfx_backend,
-            emulation_speed=emulation_speed,
-            blocking_input=blocking_input,
-            use_exi_inputs=use_exi_inputs,
-            enable_ffw=enable_ffw,
-            backend="local",
-            agent=agent,
-        )
+        res = _empty_match_result("not_run", stage=st)
+        for attempt in range(2):
+            res = evaluate_vs_cpu(
+                checkpoint_path=checkpoint_path,
+                iso_path=iso_path,
+                dolphin_path=dolphin_path,
+                port=port,
+                opponent_port=opponent_port,
+                cpu_level=cpu_level,
+                opponent_char=opponent_char,
+                stage=st,
+                sample=sample,
+                sample_cstick=sample_cstick,
+                temperature=temperature,
+                button_threshold=button_threshold,
+                shield_threshold=shield_threshold,
+                gru_window_mode=gru_window_mode,
+                max_match_frames=max_match_frames,
+                menu_timeout_sec=menu_timeout_sec,
+                gfx_backend=gfx_backend,
+                emulation_speed=emulation_speed,
+                blocking_input=blocking_input,
+                use_exi_inputs=use_exi_inputs,
+                enable_ffw=enable_ffw,
+                backend=backend if use_wsl else "local",
+                wsl_distro=wsl_distro,
+                wsl_python=wsl_python,
+                wsl_dolphin_path=wsl_dolphin_path,
+                slippi_port=51441 + i * 2 + attempt,
+            )
+            if res["cpu_eval_status"] in ("ok", "timeout"):
+                break
         matches.append(res)
         print(
             f"Match {i + 1}/{num_matches} ({st}): stocks={res['cpu_stocks_taken']}-{res['cpu_stocks_lost']} "
@@ -929,7 +971,7 @@ def evaluate_benchmark(
     n = max(len(matches), 1)
     summary = {
         "num_matches": len(matches),
-        "gru_window_mode": agent.gru_window_mode,
+        "gru_window_mode": effective_window_mode,
         "stocks_taken": round(sum(m["cpu_stocks_taken"] for m in matches) / n, 3),
         "stocks_lost": round(sum(m["cpu_stocks_lost"] for m in matches) / n, 3),
         "win_rate": round(sum(m["cpu_match_won"] for m in matches) / n, 3),
@@ -1003,6 +1045,7 @@ def run_live(args: argparse.Namespace) -> None:
                     agent.reset()
                     in_match = False
 
+                opp_ready = _opp_css_ready(gamestate, args.opponent_port, opp_char, args.cpu_level)
                 _call_menu_helper(
                     mh_self,
                     gamestate,
@@ -1011,7 +1054,7 @@ def run_live(args: argparse.Namespace) -> None:
                     stage_enum,
                     cpu_level=0,
                     costume=0,
-                    autostart=True,
+                    autostart=opp_ready,
                 )
                 _call_menu_helper(
                     mh_opp,
@@ -1026,10 +1069,7 @@ def run_live(args: argparse.Namespace) -> None:
                 controller_self.flush()
                 controller_opp.flush()
     finally:
-        try:
-            console.stop()
-        except Exception:
-            pass
+        _safe_stop_console(console)
 
 
 def main() -> None:
@@ -1065,6 +1105,7 @@ def main() -> None:
     parser.add_argument("--wsl-distro", type=str, default=None)
     parser.add_argument("--wsl-python", type=str, default=None)
     parser.add_argument("--wsl-dolphin-path", type=str, default=None)
+    parser.add_argument("--slippi-port", type=int, default=51441)
     args = parser.parse_args()
 
     cfg_eval: Dict[str, Any] = {}
@@ -1185,6 +1226,7 @@ def main() -> None:
             wsl_distro=args.wsl_distro,
             wsl_python=args.wsl_python,
             wsl_dolphin_path=args.wsl_dolphin_path,
+            slippi_port=args.slippi_port,
         )
         print("Single match result:", json.dumps(result))
     else:
