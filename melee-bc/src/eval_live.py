@@ -315,9 +315,16 @@ class LiveBCAgent:
                 return_seq=False,
             )
 
-        # Autoregressive step 1: predict buttons (stochastic Bernoulli for v2 prev_action, thresholded for v1)
+        # Autoregressive step 1: predict buttons (categorical 11-combo softmax, stochastic Bernoulli, or thresholded)
         button_logits = self.model.head.predict_buttons(feat)[0]
-        if self.sample and self.sample_buttons:
+        if getattr(self.model.head, "categorical_buttons", False):
+            if self.sample:
+                combo_probs = torch.softmax(button_logits / self.temperature, dim=-1)
+                combo_idx = int(torch.multinomial(combo_probs, num_samples=1).item())
+            else:
+                combo_idx = int(button_logits.argmax(dim=-1).item())
+            btn_cond = self.model.head.combo_table[combo_idx].to(device=feat.device, dtype=feat.dtype)
+        elif self.sample and self.sample_buttons:
             btn_probs = torch.sigmoid(button_logits / self.temperature)
             btn_cond = torch.bernoulli(btn_probs).to(dtype=feat.dtype)
         else:
@@ -360,8 +367,12 @@ class LiveBCAgent:
         return decode_controller(main_cls, cstick_cls, btn_vec, main_centroids=self.stick_centroids)
 
 
-def apply_action_to_controller(controller: Any, decoded: Dict[str, object]) -> None:
-    """Send decoded stick centroids and buttons to a libmelee Controller."""
+def apply_action_to_controller(controller: Any, decoded: Dict[str, object], flush: bool = False) -> None:
+    """Queue decoded stick centroids and buttons onto a libmelee Controller.
+
+    NOTE: libmelee's Console.step() flushes all attached controllers once per frame automatically.
+    Leave flush=False during live Dolphin loops to prevent double-flushing the EXI input queue.
+    """
     controller.release_all()
     mx, my = decoded["main_stick"]  # type: ignore[misc]
     cx, cy = decoded["c_stick"]  # type: ignore[misc]
@@ -382,7 +393,8 @@ def apply_action_to_controller(controller: Any, decoded: Dict[str, object]) -> N
         controller.press_button(melee.Button.BUTTON_L)
         controller.press_shoulder(melee.Button.BUTTON_L, 1.0)
 
-    controller.flush()
+    if flush:
+        controller.flush()
 
 
 class _MockController:
@@ -480,7 +492,7 @@ def run_dry_run(
             players={1: me_player, 2: opp_player},
         )
         decoded = agent.step(gs, self_port=1, opp_port=2)
-        apply_action_to_controller(ctrl, decoded)
+        apply_action_to_controller(ctrl, decoded, flush=True)
 
     assert ctrl.flushes == 30
     assert len(ctrl.main_history) == 30 and len(ctrl.c_history) == 30
@@ -866,6 +878,7 @@ def evaluate_vs_cpu(
         console_kwargs["gfx_backend"] = "Null"
         console_kwargs["copy_home_directory"] = False
         console_kwargs["use_exi_inputs"] = True
+        console_kwargs["blocking_input"] = True
         if "enable_ffw" in init_params:
             console_kwargs["enable_ffw"] = bool(enable_ffw)
         if "emulation_speed" in init_params:
@@ -927,9 +940,6 @@ def evaluate_vs_cpu(
                 if cur_frame < 0 or port not in gamestate.players or opponent_port not in gamestate.players:
                     agent.reset()
                     controller_self.release_all()
-                    controller_self.flush()
-                    if blocking_input or using_exi:
-                        controller_opp.flush()
                     continue
 
                 me = gamestate.players[port]
@@ -973,9 +983,7 @@ def evaluate_vs_cpu(
                     prev_self_action = cur_self_action
 
                 decoded = agent.step(gamestate, self_port=port, opp_port=opponent_port)
-                apply_action_to_controller(controller_self, decoded)
-                if blocking_input or using_exi:
-                    controller_opp.flush()
+                apply_action_to_controller(controller_self, decoded, flush=False)
                 match_frames += 1
 
                 if last_self_stocks <= 0 or last_opp_stocks <= 0 or match_frames >= max_match_frames:
@@ -1007,8 +1015,6 @@ def evaluate_vs_cpu(
                     costume=1,
                     autostart=False,
                 )
-                controller_self.flush()
-                controller_opp.flush()
     finally:
         _safe_stop_console(console)
 
@@ -1184,14 +1190,13 @@ def run_live(args: argparse.Namespace) -> None:
                     agent.reset()
                     in_match = False
                     controller_self.release_all()
-                    controller_self.flush()
                     continue
 
                 if not in_match:
                     agent.reset()
                     in_match = True
                 decoded = agent.step(gamestate, self_port=args.port, opp_port=args.opponent_port)
-                apply_action_to_controller(controller_self, decoded)
+                apply_action_to_controller(controller_self, decoded, flush=False)
             else:
                 if in_match:
                     agent.reset()
@@ -1218,8 +1223,6 @@ def run_live(args: argparse.Namespace) -> None:
                     costume=1,
                     autostart=False,
                 )
-                controller_self.flush()
-                controller_opp.flush()
     finally:
         _safe_stop_console(console)
 

@@ -195,3 +195,55 @@ TRIGGER_THRESHOLD = 0.85
 # Continuous feature slices affected by horizontal mirroring
 CONT_MIRROR_NEGATE_INDICES: Tuple[int, ...] = (0, 6, 7, 14, 20)
 CONT_MIRROR_FLIP_INDICES: Tuple[int, ...] = (10, 22)
+
+# Continuous feature slices perturbed by anti-SD Gaussian noise during training (positions + velocities)
+INPUT_NOISE_CONT_INDICES: Tuple[int, ...] = (0, 1, 6, 7, 8, 14, 15, 20, 21)
+
+# 11 valid Melee button combinations covering 99.87% of human frames:
+# Bit order: A=1, B=2, Jump=4, Z=8, Shield=16
+BUTTON_COMBO_BITMASKS: Tuple[int, ...] = (
+    0,   # 0: NONE
+    1,   # 1: A
+    2,   # 2: B
+    4,   # 3: Jump
+    8,   # 4: Z
+    16,  # 5: Shield
+    20,  # 6: Jump+Shield (wavedash / jump-cancel shield)
+    17,  # 7: A+Shield (shield grab)
+    5,   # 8: A+Jump (instant aerial)
+    18,  # 9: B+Shield (Up-B OoS)
+    12,  # 10: Jump+Z (JC grab / aerial)
+)
+
+
+def _build_button_combo_tables() -> Tuple[np.ndarray, np.ndarray]:
+    vectors = np.zeros((len(BUTTON_COMBO_BITMASKS), len(BUTTON_NAMES)), dtype=np.float32)
+    mask_to_idx: Dict[int, int] = {}
+    for idx, mask in enumerate(BUTTON_COMBO_BITMASKS):
+        mask_to_idx[mask] = idx
+        for bit in range(len(BUTTON_NAMES)):
+            if (mask >> bit) & 1:
+                vectors[idx, bit] = 1.0
+
+    # Map all 32 possible 5-bit masks to the closest valid combo (exact match if present, else highest-overlap valid subset)
+    lut = np.zeros(32, dtype=np.int64)
+    for raw_mask in range(32):
+        if raw_mask in mask_to_idx:
+            lut[raw_mask] = mask_to_idx[raw_mask]
+            continue
+        best_idx = 0
+        best_score = (-1, -1)
+        for idx, valid_mask in enumerate(BUTTON_COMBO_BITMASKS):
+            if (valid_mask & ~raw_mask) == 0:  # valid_mask is a subset of raw_mask
+                overlap = bin(valid_mask & raw_mask).count("1")
+                # Prefer non-Shield attacks/jumps/Z over plain Shield on rare multi-press overlaps
+                priority = 1 if (valid_mask & 0b01111) else 0
+                score = (overlap, priority)
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+        lut[raw_mask] = best_idx
+    return vectors, lut
+
+
+BUTTON_COMBO_VECTORS, BITMASK_TO_COMBO_IDX = _build_button_combo_tables()

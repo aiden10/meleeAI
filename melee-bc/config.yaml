@@ -106,7 +106,7 @@ eval_live:
   menu_timeout_sec: 120.0
   gfx_backend: "Null"
   emulation_speed: 0.0
-  blocking_input: false
+  blocking_input: true
 
 paths:
   state_dir: state

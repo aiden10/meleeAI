@@ -18,7 +18,13 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from src.constants import BUTTON_NAMES, CHARACTER_INFO, load_stick_clusters
+from src.constants import (
+    BITMASK_TO_COMBO_IDX,
+    BUTTON_NAMES,
+    CHARACTER_INFO,
+    INPUT_NOISE_CONT_INDICES,
+    load_stick_clusters,
+)
 from src.dataset import MeleeSequenceStore, StatefulSequenceLoader, create_dataloader, iter_sequence_batches
 from src.manifest import load_config, resolve_project_paths
 from src.model import GRUTrunk, MeleeBCModel, build_model
@@ -41,11 +47,21 @@ FULL_TRAIN_HEADER = [
 ]
 
 
+def _buttons_to_combo_idx(tgt_btn: torch.Tensor) -> torch.Tensor:
+    """Convert (..., 5) binary button tensor [A,B,Jump,Z,Shield] to categorical combo indices [0..10]."""
+    b = (tgt_btn >= 0.5).to(dtype=torch.long)
+    bits = b[..., 0] + 2 * b[..., 1] + 4 * b[..., 2] + 8 * b[..., 3] + 16 * b[..., 4]
+    lut = torch.as_tensor(BITMASK_TO_COMBO_IDX, dtype=torch.long, device=tgt_btn.device)
+    return lut[bits]
+
+
 def compute_loss(
     outputs: Dict[str, torch.Tensor],
     targets: Dict[str, torch.Tensor],
     loss_weights: Dict[str, float],
     loss_mask: Optional[torch.Tensor] = None,
+    categorical_buttons: bool = False,
+    frame_weights: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     main_logits = outputs["main_logits"].reshape(-1, outputs["main_logits"].shape[-1])
     cstick_logits = outputs["cstick_logits"].reshape(-1, outputs["cstick_logits"].shape[-1])
@@ -53,7 +69,8 @@ def compute_loss(
 
     tgt_main = targets["main"].reshape(-1)
     tgt_cstick = targets["cstick"].reshape(-1)
-    tgt_btn = targets["buttons"].reshape(-1, btn_logits.shape[-1])
+    tgt_btn = targets["buttons"].reshape(-1, len(BUTTON_NAMES))
+    fw_flat = frame_weights.reshape(-1) if frame_weights is not None else None
 
     if loss_mask is not None:
         mask_flat = loss_mask.reshape(-1).to(dtype=torch.bool)
@@ -66,10 +83,29 @@ def compute_loss(
         tgt_main = tgt_main[mask_flat]
         tgt_cstick = tgt_cstick[mask_flat]
         tgt_btn = tgt_btn[mask_flat]
+        if fw_flat is not None:
+            fw_flat = fw_flat[mask_flat]
 
-    loss_main = F.cross_entropy(main_logits, tgt_main)
-    loss_cstick = F.cross_entropy(cstick_logits, tgt_cstick)
-    loss_buttons = F.binary_cross_entropy_with_logits(btn_logits, tgt_btn)
+    if fw_flat is None:
+        loss_main = F.cross_entropy(main_logits, tgt_main)
+        loss_cstick = F.cross_entropy(cstick_logits, tgt_cstick)
+        if categorical_buttons:
+            loss_buttons = F.cross_entropy(btn_logits, _buttons_to_combo_idx(tgt_btn))
+        else:
+            loss_buttons = F.binary_cross_entropy_with_logits(btn_logits, tgt_btn)
+    else:
+        w = fw_flat.to(dtype=main_logits.dtype)
+        w_sum = w.sum().clamp_min(1e-6)
+        loss_main = (F.cross_entropy(main_logits, tgt_main, reduction="none") * w).sum() / w_sum
+        loss_cstick = (F.cross_entropy(cstick_logits, tgt_cstick, reduction="none") * w).sum() / w_sum
+        if categorical_buttons:
+            loss_buttons = (
+                F.cross_entropy(btn_logits, _buttons_to_combo_idx(tgt_btn), reduction="none") * w
+            ).sum() / w_sum
+        else:
+            btn_per_frame = F.binary_cross_entropy_with_logits(btn_logits, tgt_btn, reduction="none").mean(dim=-1)
+            loss_buttons = (btn_per_frame * w).sum() / w_sum
+
     total_loss = (
         float(loss_weights["main"]) * loss_main
         + float(loss_weights["cstick"]) * loss_cstick
@@ -222,8 +258,14 @@ def train_stateful_epoch(
     """Train one full epoch using Stateful Truncated BPTT across concurrent replay slots."""
     assert isinstance(model.trunk, GRUTrunk), "Stateful BPTT requires GRUTrunk."
     model.train()
-    loss_weights = config["train"]["loss_weights"]
-    grad_clip = float(config["train"]["grad_clip_norm"])
+    tcfg = config["train"]
+    loss_weights = tcfg["loss_weights"]
+    grad_clip = float(tcfg["grad_clip_norm"])
+    cat_buttons = bool(getattr(model.head, "categorical_buttons", False))
+    offstage_w = float(tcfg.get("offstage_loss_weight", 1.0))
+    onset_w = float(tcfg.get("button_onset_weight", 1.0))
+    noise_std = float(tcfg.get("input_noise_std", 0.0))
+    noise_idx = list(INPUT_NOISE_CONT_INDICES)
 
     hx: Optional[torch.Tensor] = None
     total_samples = 0
@@ -238,6 +280,26 @@ def train_stateful_epoch(
         r_mask = reset_mask.to(device=device)
         l_mask = loss_mask.to(device=device)
         valid_frames = int(l_mask.sum().item())
+
+        # Compute per-frame importance weights BEFORE adding input noise
+        frame_weights: Optional[torch.Tensor] = None
+        if offstage_w > 1.0 or onset_w > 1.0:
+            fw = torch.ones_like(l_mask, dtype=torch.float32)
+            if offstage_w > 1.0:
+                offstage = w["cont"][..., 13] > 0.5
+                fw = torch.where(offstage, fw * offstage_w, fw)
+            if onset_w > 1.0 and "prev_buttons" in w:
+                onset = ((t["buttons"] > 0.5) & (w["prev_buttons"] < 0.5)).any(dim=-1)
+                fw = torch.where(onset, fw * onset_w, fw)
+            frame_weights = fw.clamp_max(6.0)
+
+        # Anti-SD Gaussian perturbation on continuous positions and velocities
+        if noise_std > 0.0:
+            cont_noisy = w["cont"].clone()
+            cont_noisy[..., noise_idx] = cont_noisy[..., noise_idx] + (
+                torch.randn_like(cont_noisy[..., noise_idx]) * noise_std
+            )
+            w["cont"] = cont_noisy
 
         bsz = int(w["cont"].shape[0])
         if hx is None or hx.shape[1] != bsz:
@@ -258,7 +320,14 @@ def train_stateful_epoch(
                 return_hidden=True,
                 return_seq=True,
             )
-            loss, l_main, l_cstick, l_btn = compute_loss(outputs, t, loss_weights, loss_mask=l_mask)
+            loss, l_main, l_cstick, l_btn = compute_loss(
+                outputs,
+                t,
+                loss_weights,
+                loss_mask=l_mask,
+                categorical_buttons=cat_buttons,
+                frame_weights=frame_weights,
+            )
 
         hx = h_next.detach()
         if valid_frames == 0:
@@ -314,6 +383,7 @@ def evaluate_stateful_gru(
     assert isinstance(model.trunk, GRUTrunk), "Stateful eval requires GRUTrunk."
     model.eval()
     loss_weights = config["train"]["loss_weights"]
+    cat_buttons = bool(getattr(model.head, "categorical_buttons", False))
 
     hx: Optional[torch.Tensor] = None
     total_samples = 0
@@ -354,7 +424,9 @@ def evaluate_stateful_gru(
                 return_hidden=True,
                 return_seq=True,
             )
-            loss, l_main, l_cstick, l_btn = compute_loss(outputs, t, loss_weights, loss_mask=l_mask)
+            loss, l_main, l_cstick, l_btn = compute_loss(
+                outputs, t, loss_weights, loss_mask=l_mask, categorical_buttons=cat_buttons
+            )
 
         hx = h_next.detach()
         mask_flat = l_mask.reshape(-1)
@@ -378,9 +450,13 @@ def evaluate_stateful_gru(
             main_total_non_neutral += nn_count
             main_correct_non_neutral += int((pred_main[non_neutral_mask] == tgt_main[non_neutral_mask]).sum().item())
 
-        btn_logits_flat = outputs["button_logits"].reshape(-1, n_btns)[mask_flat]
+        btn_logits_flat = outputs["button_logits"].reshape(-1, outputs["button_logits"].shape[-1])[mask_flat]
         tgt_btn_flat = t["buttons"].reshape(-1, n_btns)[mask_flat]
-        pred_btn = (torch.sigmoid(btn_logits_flat) >= 0.5).cpu()
+        if cat_buttons:
+            pred_combo = btn_logits_flat.argmax(dim=-1)
+            pred_btn = (model.head.combo_table[pred_combo] >= 0.5).cpu()
+        else:
+            pred_btn = (torch.sigmoid(btn_logits_flat) >= 0.5).cpu()
         tgt_btn = (tgt_btn_flat >= 0.5).cpu()
         tp += (pred_btn & tgt_btn).sum(dim=0)
         fp += (pred_btn & ~tgt_btn).sum(dim=0)
@@ -613,9 +689,20 @@ def load_checkpoint(
     model: MeleeBCModel,
     optimizer: Optional[torch.optim.Optimizer] = None,
     map_location: str | torch.device = "cpu",
+    strict: bool = True,
 ) -> Dict[str, Any]:
     ckpt = torch.load(path, map_location=map_location, weights_only=False)
-    model.load_state_dict(ckpt["model_state_dict"])
+    if strict:
+        model.load_state_dict(ckpt["model_state_dict"])
+    else:
+        src_sd = ckpt["model_state_dict"]
+        dst_sd = model.state_dict()
+        matched = {k: v for k, v in src_sd.items() if k in dst_sd and dst_sd[k].shape == v.shape}
+        incompatible = model.load_state_dict(matched, strict=False)
+        print(
+            f"Partial checkpoint load: matched={len(matched)}/{len(dst_sd)}, "
+            f"freshly_init={list(incompatible.missing_keys)}"
+        )
     if optimizer is not None and "optimizer_state_dict" in ckpt:
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
     return ckpt
@@ -664,7 +751,8 @@ def run_full_train(
     best_val_loss = float("inf")
 
     if resume_path is not None and resume_path.exists():
-        ckpt = load_checkpoint(resume_path, model, optimizer=None, map_location=device)
+        strict_load = not bool(config["model"].get("categorical_buttons", False))
+        ckpt = load_checkpoint(resume_path, model, optimizer=None, map_location=device, strict=strict_load)
         prev_val = ckpt.get("val_metrics", {}).get("val_loss_total")
         if prev_val is not None and not reset_best_val:
             best_val_loss = float(prev_val)
@@ -680,6 +768,7 @@ def run_full_train(
     stateful_bptt = bool(mcfg.get("stateful_bptt", False))
     burn_in_frames = int(tcfg.get("burn_in_frames", 16))
     mirror_prob = float(tcfg.get("mirror_prob", 0.5)) if stateful_bptt else 0.0
+    mask_sd_frames = int(tcfg.get("mask_sd_frames", 0))
     loss_weights = tcfg["loss_weights"]
     grad_clip = float(tcfg["grad_clip_norm"])
 
@@ -758,7 +847,10 @@ def run_full_train(
     latest_ckpt = latest_out_path if latest_out_path is not None else (paths["checkpoints_dir"] / "latest.pt")
 
     print(
-        f"Full-train starting (stateful_bptt={stateful_bptt}, stream_groups={stream_groups}, mirror_prob={mirror_prob}): "
+        f"Full-train starting (stateful_bptt={stateful_bptt}, stream_groups={stream_groups}, "
+        f"mirror_prob={mirror_prob}, cat_btn={bool(mcfg.get('categorical_buttons', False))}, "
+        f"offstage_w={tcfg.get('offstage_loss_weight', 1.0)}, onset_w={tcfg.get('button_onset_weight', 1.0)}, "
+        f"noise={tcfg.get('input_noise_std', 0.0)}, mask_sd={mask_sd_frames}): "
         f"shards={len(train_shard_paths)} ({total_train_frames:,} frames, {total_train_trajs} trajs), "
         f"val={val_store.total_frames:,} frames, epochs={epochs}, bsz={bsz}, seq_len={seq_len}, "
         f"steps/epoch~{steps_per_epoch}, lr={base_lr:.1e}->{target_min_lr:.1e}"
@@ -789,6 +881,7 @@ def run_full_train(
                     shuffle_replays=True,
                     mirror_prob=mirror_prob,
                     main_mirror_map=mirror_map,
+                    mask_sd_frames=mask_sd_frames,
                     seed=int(config.get("seed", 42)) + epoch * 1000 + g_idx,
                 )
                 g_tr = train_stateful_epoch(
@@ -832,6 +925,7 @@ def run_full_train(
                 shuffle_replays=True,
                 mirror_prob=mirror_prob,
                 main_mirror_map=mirror_map,
+                mask_sd_frames=mask_sd_frames,
                 seed=int(config.get("seed", 42)) + epoch,
             )
             tr = train_stateful_epoch(
@@ -1041,11 +1135,26 @@ def main() -> None:
     parser.add_argument("--latest-out", type=Path, default=None)
     parser.add_argument("--reset-best-val", action="store_true")
     parser.add_argument("--max-shards-in-ram", type=int, default=35)
+    parser.add_argument("--categorical-buttons", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--offstage-weight", type=float, default=None)
+    parser.add_argument("--onset-weight", type=float, default=None)
+    parser.add_argument("--input-noise", type=float, default=None)
+    parser.add_argument("--mask-sd-frames", type=int, default=None)
     args = parser.parse_args()
 
     config_path = args.config.resolve()
     config = load_config(config_path)
     project_root = config_path.parent
+    if args.categorical_buttons is not None:
+        config["model"]["categorical_buttons"] = bool(args.categorical_buttons)
+    if args.offstage_weight is not None:
+        config["train"]["offstage_loss_weight"] = float(args.offstage_weight)
+    if args.onset_weight is not None:
+        config["train"]["button_onset_weight"] = float(args.onset_weight)
+    if args.input_noise is not None:
+        config["train"]["input_noise_std"] = float(args.input_noise)
+    if args.mask_sd_frames is not None:
+        config["train"]["mask_sd_frames"] = int(args.mask_sd_frames)
 
     def _res(p: Optional[Path]) -> Optional[Path]:
         if p is None:

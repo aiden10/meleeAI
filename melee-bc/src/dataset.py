@@ -379,6 +379,7 @@ class StatefulSequenceLoader:
         shuffle_replays: bool = True,
         mirror_prob: float = 0.0,
         main_mirror_map: Optional[np.ndarray] = None,
+        mask_sd_frames: int = 0,
         seed: Optional[int] = None,
     ) -> None:
         self.store = store
@@ -389,10 +390,41 @@ class StatefulSequenceLoader:
         self.main_mirror_map = (
             torch.as_tensor(main_mirror_map, dtype=torch.long) if main_mirror_map is not None else None
         )
+        self.mask_sd_frames = int(mask_sd_frames)
+        self.sd_exclude_mask: Optional[torch.Tensor] = (
+            self._build_sd_exclude_mask(store, self.mask_sd_frames) if self.mask_sd_frames > 0 else None
+        )
         self.rng = random.Random(seed)
         self.batch_size = min(int(batch_size), len(store.replay_ranges))
         if self.batch_size <= 0:
             raise ValueError("StatefulSequenceLoader requires at least 1 replay.")
+
+    @staticmethod
+    def _build_sd_exclude_mask(store: MeleeSequenceStore, window_frames: int) -> torch.Tensor:
+        """Mark frames preceding human self-destructs (stock drop at <45% with no recent damage) for loss masking."""
+        n = store.total_frames
+        excl = torch.zeros(n, dtype=torch.bool)
+        pct = store.cont[:, 2].float()
+        stocks = store.cont[:, 3].float()
+        dmg_win = 180
+        for r_s, r_e in store.replay_ranges:
+            if r_e - r_s < 4:
+                continue
+            s_slice = stocks[r_s:r_e]
+            p_slice = pct[r_s:r_e]
+            drops = torch.nonzero(s_slice[1:] < s_slice[:-1] - 0.05, as_tuple=False).squeeze(-1) + 1
+            for d_rel in drops.tolist():
+                if float(p_slice[d_rel - 1].item()) >= 0.45:
+                    continue
+                lo_dmg = max(0, d_rel - dmg_win)
+                # Check if percent increased meaningfully before the stock loss
+                p_win = p_slice[lo_dmg:d_rel]
+                took_hit = bool((p_win[1:] > p_win[:-1] + 0.015).any().item()) if len(p_win) > 1 else False
+                if not took_hit:
+                    lo = r_s + max(0, d_rel - window_frames)
+                    hi = r_s + d_rel + 1
+                    excl[lo:hi] = True
+        return excl
 
     def estimate_steps(self) -> int:
         total_chunks = sum(
@@ -505,6 +537,8 @@ class StatefulSequenceLoader:
                 valid_start_t = max(0, self.burn_in_frames - age0)
                 if valid_start_t < avail:
                     loss_mask[i, valid_start_t:avail] = True
+                    if self.sd_exclude_mask is not None:
+                        loss_mask[i, valid_start_t:avail] &= ~self.sd_exclude_mask[s + valid_start_t : e]
 
                 slot_pos[i] = e
                 slot_age[i] = age0 + avail

@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from src.constants import (
+    BUTTON_COMBO_VECTORS,
     BUTTON_NAMES,
     CONT_DIM_V1,
     CSTICK_CENTROIDS,
@@ -247,22 +248,31 @@ class GRUTrunk(nn.Module):
 
 
 class ControllerHead(nn.Module):
-    """Multi-discrete head (supports legacy parallel v1 and autoregressive buttons -> sticks v2)."""
+    """Multi-discrete head (supports legacy parallel v1, autoregressive BCE v2, and categorical button-combo v3)."""
 
     def __init__(
         self,
         input_dim: int = 256,
         num_main_classes: int = len(MAIN_STICK_CENTROIDS_V1),
         autoregressive: bool = False,
+        categorical_buttons: bool = False,
     ) -> None:
         super().__init__()
         self.autoregressive = bool(autoregressive)
+        self.categorical_buttons = bool(categorical_buttons)
         self.num_main_classes = int(num_main_classes)
         n_btn = len(BUTTON_NAMES)
+        n_combos = len(BUTTON_COMBO_VECTORS)
         n_c = len(CSTICK_CENTROIDS)
+        self.register_buffer("combo_table", torch.from_numpy(BUTTON_COMBO_VECTORS.copy()), persistent=False)
 
         if self.autoregressive:
-            self.button_head = nn.Linear(input_dim, n_btn)
+            if self.categorical_buttons:
+                self.button_combo_head: Optional[nn.Linear] = nn.Linear(input_dim, n_combos)
+                self.button_head: Optional[nn.Linear] = None
+            else:
+                self.button_head = nn.Linear(input_dim, n_btn)
+                self.button_combo_head = None
             self.main_stick_head = nn.Sequential(
                 nn.Linear(input_dim + n_btn, 256),
                 nn.GELU(),
@@ -274,19 +284,29 @@ class ControllerHead(nn.Module):
                 nn.Linear(128, n_c),
             )
         else:
+            self.button_head = None
+            self.button_combo_head = None
             self.main_logits = nn.Linear(input_dim, self.num_main_classes)
             self.cstick_logits = nn.Linear(input_dim, n_c)
             self.button_logits = nn.Linear(input_dim, n_btn)
 
     def predict_buttons(self, h: torch.Tensor) -> torch.Tensor:
         if self.autoregressive:
+            if self.categorical_buttons and self.button_combo_head is not None:
+                return self.button_combo_head(h)
+            assert self.button_head is not None
             return self.button_head(h)
         return self.button_logits(h)
 
     def predict_sticks(self, h: torch.Tensor, btn_cond: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.autoregressive:
             if btn_cond is None:
-                btn_cond = (torch.sigmoid(self.button_head(h)) >= 0.5).to(dtype=h.dtype)
+                b_out = self.predict_buttons(h)
+                if self.categorical_buttons:
+                    combo_idx = b_out.argmax(dim=-1)
+                    btn_cond = self.combo_table[combo_idx].to(dtype=h.dtype)
+                else:
+                    btn_cond = (torch.sigmoid(b_out) >= 0.5).to(dtype=h.dtype)
             else:
                 btn_cond = btn_cond.to(dtype=h.dtype)
             h_cond = torch.cat([h, btn_cond], dim=-1)
@@ -299,9 +319,12 @@ class ControllerHead(nn.Module):
         target_buttons: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         if self.autoregressive:
-            button_logits = self.button_head(h)
+            button_logits = self.predict_buttons(h)
             if target_buttons is not None:
                 btn_cond = target_buttons.to(dtype=h.dtype)
+            elif self.categorical_buttons:
+                combo_idx = button_logits.argmax(dim=-1)
+                btn_cond = self.combo_table[combo_idx].to(dtype=h.dtype)
             else:
                 btn_cond = (torch.sigmoid(button_logits) >= 0.5).to(dtype=h.dtype)
             main_logits, cstick_logits = self.predict_sticks(h, btn_cond)
@@ -405,6 +428,7 @@ def build_model(config: Dict[str, Any]) -> MeleeBCModel:
     prev_action_span_min = int(mcfg.get("prev_action_span_min", 4))
     prev_action_span_max = int(mcfg.get("prev_action_span_max", 16))
     autoregressive = bool(mcfg.get("autoregressive_head", False))
+    categorical_buttons = bool(mcfg.get("categorical_buttons", False))
 
     encoder = FrameEncoder(
         cont_dim=cont_dim,
@@ -450,5 +474,6 @@ def build_model(config: Dict[str, Any]) -> MeleeBCModel:
         input_dim=getattr(trunk, "output_dim", hidden_dim),
         num_main_classes=num_main,
         autoregressive=autoregressive,
+        categorical_buttons=categorical_buttons,
     )
     return MeleeBCModel(encoder=encoder, trunk=trunk, head=head)
