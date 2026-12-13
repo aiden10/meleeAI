@@ -1,9 +1,12 @@
-"""Training, validation metrics, checkpointing, and single-replay overfit sanity check."""
+"""Training, full-shard cosine-decay training, validation metrics, checkpointing, and overfit sanity check."""
 
 from __future__ import annotations
 
 import argparse
+import csv
+import math
 import os
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
@@ -14,8 +17,25 @@ from torch.utils.data import DataLoader
 
 from src.constants import BUTTON_NAMES
 from src.dataset import MeleeSequenceStore, create_dataloader, iter_sequence_batches
-from src.manifest import load_config
+from src.manifest import load_config, resolve_project_paths
 from src.model import MeleeBCModel, build_model
+
+FULL_TRAIN_HEADER = [
+    "epoch",
+    "lr",
+    "train_loss_total",
+    "train_loss_main",
+    "train_loss_cstick",
+    "train_loss_buttons",
+    "val_loss_total",
+    "val_loss_main",
+    "val_loss_cstick",
+    "val_loss_buttons",
+    "val_main_acc_all",
+    "val_main_acc_non_neutral",
+    "val_button_macro_f1",
+    "elapsed_sec",
+]
 
 
 def compute_loss(
@@ -40,6 +60,28 @@ def compute_loss(
         + float(loss_weights["buttons"]) * loss_buttons
     )
     return total_loss, loss_main, loss_cstick, loss_buttons
+
+
+def build_warmup_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_steps: int,
+    base_lr: float,
+    min_lr: float = 3e-5,
+    warmup_frac: float = 0.05,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    total_steps = max(int(total_steps), 1)
+    warmup_steps = max(1, int(total_steps * float(warmup_frac)))
+    min_ratio = max(float(min_lr) / max(float(base_lr), 1e-12), 0.0)
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return 0.01 + 0.99 * (float(step + 1) / float(warmup_steps))
+        progress = float(step - warmup_steps) / float(max(total_steps - warmup_steps, 1))
+        progress = min(max(progress, 0.0), 1.0)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_ratio + (1.0 - min_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
 def _autocast_ctx(device: torch.device):
@@ -69,6 +111,8 @@ def _run_train_batches(
     grad_clip: float,
     return_seq: bool,
     scaler: Optional[torch.amp.GradScaler] = None,
+    scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
+    log_every: int = 0,
 ) -> Dict[str, float]:
     model.train()
     total_samples = 0
@@ -77,7 +121,8 @@ def _run_train_batches(
     sum_cstick = 0.0
     sum_buttons = 0.0
 
-    for window, targets in batch_iter:
+    t0 = time.monotonic()
+    for step_idx, (window, targets) in enumerate(batch_iter, start=1):
         w, t = _move_batch(window, targets, device)
         bsz = int(t["main"].numel())
         optimizer.zero_grad(set_to_none=True)
@@ -103,11 +148,22 @@ def _run_train_batches(
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
             optimizer.step()
 
+        if scheduler is not None:
+            scheduler.step()
+
         total_samples += bsz
         sum_total += float(loss.item()) * bsz
         sum_main += float(l_main.item()) * bsz
         sum_cstick += float(l_cstick.item()) * bsz
         sum_buttons += float(l_btn.item()) * bsz
+
+        if log_every > 0 and step_idx % log_every == 0:
+            cur_lr = optimizer.param_groups[0]["lr"]
+            elapsed = time.monotonic() - t0
+            print(
+                f"  step {step_idx:5d} | lr={cur_lr:.2e} | "
+                f"running_loss={sum_total / max(total_samples, 1):.4f} | {elapsed:.1f}s"
+            )
 
     denom = max(total_samples, 1)
     return {
@@ -178,7 +234,7 @@ def train_gru_steps(
         metrics = _run_train_batches(
             model=model,
             optimizer=optimizer,
-            batch_iter=iter_sequence_batches(store, batch_size=bsz, shuffle=True, max_steps=None),
+            batch_iter=iter_sequence_batches(store, batch_size=bsz, shuffle=True, max_steps=None, random_phase=True),
             device=device,
             loss_weights=loss_weights,
             grad_clip=grad_clip,
@@ -337,6 +393,134 @@ def load_checkpoint(
     return ckpt
 
 
+def run_full_train(
+    config: Dict[str, Any],
+    project_root: Path,
+    epochs: int,
+    resume_path: Optional[Path] = None,
+    batch_size: Optional[int] = None,
+    lr: Optional[float] = None,
+    min_lr: Optional[float] = None,
+    warmup_frac: Optional[float] = None,
+    metrics_csv_path: Optional[Path] = None,
+) -> Dict[str, float]:
+    """Train across ALL accumulated train shards for full epochs with linear warmup + cosine LR decay."""
+    paths = resolve_project_paths(config, project_root)
+    train_shard_paths = sorted(paths["train_shards_dir"].glob("batch_*.pt"))
+    val_shard_paths = sorted(paths["val_shards_dir"].glob("val_*.pt"))
+    if not train_shard_paths or not val_shard_paths:
+        raise RuntimeError("Full train requires both train and val shards to be present.")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = build_model(config).to(device)
+    best_val_loss = float("inf")
+
+    if resume_path is not None and resume_path.exists():
+        ckpt = load_checkpoint(resume_path, model, optimizer=None, map_location=device)
+        prev_val = ckpt.get("val_metrics", {}).get("val_loss_total")
+        if prev_val is not None:
+            best_val_loss = float(prev_val)
+        print(f"Loaded weights from {resume_path} (starting best_val_loss={best_val_loss:.4f})")
+
+    tcfg = config["train"]
+    base_lr = float(lr if lr is not None else tcfg["lr"])
+    target_min_lr = float(min_lr if min_lr is not None else tcfg.get("min_lr", 3e-5))
+    w_frac = float(warmup_frac if warmup_frac is not None else tcfg.get("warmup_frac", 0.05))
+    bsz = int(batch_size if batch_size is not None else tcfg.get("full_train_batch_size", 128))
+    seq_len = int(config["model"].get("seq_len", 64))
+    loss_weights = tcfg["loss_weights"]
+    grad_clip = float(tcfg["grad_clip_norm"])
+
+    train_store = MeleeSequenceStore(train_shard_paths, seq_len=seq_len)
+    val_store = MeleeSequenceStore(val_shard_paths, seq_len=seq_len)
+    steps_per_epoch = math.ceil(int(train_store.non_overlapping_starts.shape[0]) / bsz)
+    total_steps = steps_per_epoch * int(epochs)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=base_lr,
+        weight_decay=float(tcfg["weight_decay"]),
+    )
+    scheduler = build_warmup_cosine_scheduler(
+        optimizer=optimizer,
+        total_steps=total_steps,
+        base_lr=base_lr,
+        min_lr=target_min_lr,
+        warmup_frac=w_frac,
+    )
+    use_fp16_scaler = device.type == "cuda" and not torch.cuda.is_bf16_supported()
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler) if device.type == "cuda" else None
+
+    csv_path = metrics_csv_path or (paths["state_dir"] / "full_train_metrics.csv")
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not csv_path.exists()
+
+    best_ckpt = paths["checkpoints_dir"] / "best.pt"
+    latest_ckpt = paths["checkpoints_dir"] / "latest.pt"
+
+    print(
+        f"Full-train starting: shards={len(train_shard_paths)} ({train_store.total_frames:,} frames), "
+        f"val={val_store.non_overlapping_frames:,} frames, epochs={epochs}, "
+        f"bsz={bsz}, seq_len={seq_len}, steps/epoch~{steps_per_epoch}, lr={base_lr:.1e}->{target_min_lr:.1e}"
+    )
+
+    last_val: Dict[str, float] = {}
+    for epoch in range(1, int(epochs) + 1):
+        ep_t0 = time.monotonic()
+        tr = _run_train_batches(
+            model=model,
+            optimizer=optimizer,
+            batch_iter=iter_sequence_batches(train_store, batch_size=bsz, shuffle=True, max_steps=None, random_phase=True),
+            device=device,
+            loss_weights=loss_weights,
+            grad_clip=grad_clip,
+            return_seq=True,
+            scaler=scaler,
+            scheduler=scheduler,
+            log_every=500,
+        )
+        ev = evaluate_gru(model, val_store, device, config)
+        elapsed = round(time.monotonic() - ep_t0, 1)
+        cur_lr = float(optimizer.param_groups[0]["lr"])
+        last_val = {**tr, **ev}
+
+        improved = ev["val_loss_total"] < best_val_loss
+        if improved:
+            best_val_loss = float(ev["val_loss_total"])
+            save_checkpoint(
+                best_ckpt,
+                model=model,
+                optimizer=None,
+                config=config,
+                extra={"epoch": epoch, "val_metrics": ev},
+            )
+        save_checkpoint(
+            latest_ckpt,
+            model=model,
+            optimizer=optimizer,
+            config=config,
+            extra={"epoch": epoch, "val_metrics": ev, "best_val_loss": best_val_loss},
+        )
+
+        row = {"epoch": epoch, "lr": cur_lr, **tr, **ev, "elapsed_sec": elapsed}
+        with open(csv_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=FULL_TRAIN_HEADER)
+            if write_header:
+                writer.writeheader()
+                write_header = False
+            writer.writerow({k: row[k] for k in FULL_TRAIN_HEADER})
+
+        star = " *BEST*" if improved else ""
+        print(
+            f"[Full Epoch {epoch:2d}/{epochs}] lr={cur_lr:.2e} | "
+            f"train_loss={tr['train_loss_total']:.4f} | val_loss={ev['val_loss_total']:.4f} | "
+            f"main_acc_all={ev['val_main_acc_all']:.4f} | main_acc_nn={ev['val_main_acc_non_neutral']:.4f} | "
+            f"btn_f1={ev['val_button_macro_f1']:.4f} | {elapsed:.1f}s{star}"
+        )
+
+    return last_val
+
+
 def run_overfit_sanity(
     shard_path: Path,
     config: Dict[str, Any],
@@ -415,27 +599,56 @@ def run_overfit_sanity(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train / overfit sanity check for Melee BC.")
+    parser = argparse.ArgumentParser(description="Train / full-train / overfit sanity check for Melee BC.")
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parent.parent / "config.yaml")
-    parser.add_argument("--overfit-shard", type=Path, required=True)
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--full-train", action="store_true", help="Train full epochs across all accumulated shards.")
+    parser.add_argument("--overfit-shard", type=Path, default=None)
+    parser.add_argument("--resume", type=Path, default=None, help="Optional checkpoint weights to initialize from.")
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--min-lr", type=float, default=None)
+    parser.add_argument("--warmup-frac", type=float, default=None)
+    parser.add_argument("--metrics-out", type=Path, default=None)
     args = parser.parse_args()
 
     config_path = args.config.resolve()
     config = load_config(config_path)
-    shard_path = args.overfit_shard if args.overfit_shard.is_absolute() else (config_path.parent / args.overfit_shard)
-    metrics = run_overfit_sanity(
-        shard_path=shard_path,
-        config=config,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        lr=args.lr,
-    )
-    if metrics["val_main_acc_non_neutral"] <= 0.85 or metrics["val_button_macro_f1"] <= 0.85:
-        raise SystemExit(f"Overfit gate failed: {metrics}")
-    print("Overfit gate PASSED!")
+    project_root = config_path.parent
+
+    if args.full_train:
+        epochs = int(args.epochs if args.epochs is not None else config["train"].get("full_train_epochs", 5))
+        resume = None
+        if args.resume is not None:
+            resume = args.resume if args.resume.is_absolute() else (project_root / args.resume)
+        metrics_out = None
+        if args.metrics_out is not None:
+            metrics_out = args.metrics_out if args.metrics_out.is_absolute() else (project_root / args.metrics_out)
+        run_full_train(
+            config=config,
+            project_root=project_root,
+            epochs=epochs,
+            resume_path=resume,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            min_lr=args.min_lr,
+            warmup_frac=args.warmup_frac,
+            metrics_csv_path=metrics_out,
+        )
+    elif args.overfit_shard is not None:
+        shard_path = args.overfit_shard if args.overfit_shard.is_absolute() else (project_root / args.overfit_shard)
+        metrics = run_overfit_sanity(
+            shard_path=shard_path,
+            config=config,
+            epochs=int(args.epochs if args.epochs is not None else 30),
+            batch_size=int(args.batch_size if args.batch_size is not None else 64),
+            lr=float(args.lr if args.lr is not None else 3e-4),
+        )
+        if metrics["val_main_acc_non_neutral"] <= 0.85 or metrics["val_button_macro_f1"] <= 0.85:
+            raise SystemExit(f"Overfit gate failed: {metrics}")
+        print("Overfit gate PASSED!")
+    else:
+        raise SystemExit("Specify either --full-train or --overfit-shard <path>.")
 
 
 if __name__ == "__main__":

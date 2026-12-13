@@ -1,4 +1,4 @@
-"""Live Dolphin / libmelee inference bridge, WSL2 ExiAI fast-forward CPU evaluator, and dry-run test."""
+"""Live Dolphin / libmelee inference bridge, WSL2 ExiAI fast-forward CPU evaluator, and multi-match benchmark."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import time
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 import melee
 import numpy as np
@@ -24,6 +24,9 @@ import yaml
 from src.constants import CHARACTER_INFO, STAGE_INFO, build_stage_maps
 from src.encoding import decode_controller, encode_libmelee_frame, get_player_xy
 from src.model import build_model
+
+AIRDODGE_ACTION_ID = 236
+SD_DAMAGE_WINDOW_FRAMES = 180
 
 
 def _win_to_wsl_path(path_str: str) -> str:
@@ -71,14 +74,23 @@ def _call_menu_helper(
         melee.MenuHelper.menu_helper_simple(**kwargs)
 
 
+def _get_action_id(player_state: Any) -> int:
+    action = getattr(player_state, "action", 0)
+    return int(getattr(action, "value", action))
+
+
 class LiveBCAgent:
-    """Maintains K-frame context window (MLP) or hidden state (GRU) for live play."""
+    """Maintains K-frame context (MLP), 64-frame sliding window (v1 GRU), or carried hidden state (v2 GRU)."""
 
     def __init__(
         self,
         checkpoint_path: Path,
-        sample: bool = False,
-        temperature: float = 1.0,
+        sample: bool = True,
+        sample_cstick: bool = False,
+        temperature: float = 0.6,
+        button_threshold: float = 0.50,
+        shield_threshold: float = 0.65,
+        gru_window_mode: Optional[bool] = None,
         device: Optional[torch.device] = None,
     ) -> None:
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -94,12 +106,23 @@ class LiveBCAgent:
         self.max_jumps = int(self.char_info["max_jumps"])  # type: ignore[arg-type]
         self.stage_maps = build_stage_maps(self.config["stages"])
         self.context_frames = int(self.config["model"]["context_frames"])
+        self.seq_len = int(self.config["model"].get("seq_len", 64))
         self.is_gru = str(self.config["model"].get("trunk", "mlp")).lower() == "gru"
 
-        self.sample = bool(sample)
-        self.temperature = max(float(temperature), 1e-4)
+        if gru_window_mode is None:
+            # Default to sliding window for stateless v1 GRU checkpoints; carried hidden for stateful_bptt v2
+            self.gru_window_mode = bool(self.is_gru and not self.config["model"].get("stateful_bptt", False))
+        else:
+            self.gru_window_mode = bool(gru_window_mode)
 
-        self.frame_buffer: Deque[Tuple[np.ndarray, int, int, int]] = deque(maxlen=self.context_frames)
+        self.sample = bool(sample)
+        self.sample_cstick = bool(sample_cstick)
+        self.temperature = max(float(temperature), 1e-4)
+        self.button_threshold = float(button_threshold)
+        self.shield_threshold = float(shield_threshold)
+
+        buf_len = self.seq_len if (self.is_gru and self.gru_window_mode) else self.context_frames
+        self.frame_buffer: Deque[Tuple[np.ndarray, int, int, int]] = deque(maxlen=buf_len)
         self.hidden: Optional[torch.Tensor] = None
         self.prev_self_pos: Optional[Tuple[float, float]] = None
         self.prev_opp_pos: Optional[Tuple[float, float]] = None
@@ -128,7 +151,7 @@ class LiveBCAgent:
         self.prev_self_pos = get_player_xy(me)
         self.prev_opp_pos = get_player_xy(opp)
 
-        if self.is_gru:
+        if self.is_gru and not self.gru_window_mode:
             cont_t = torch.from_numpy(frame_tuple[0]).view(1, 1, -1).to(self.device)
             self_act_t = torch.tensor([[frame_tuple[1]]], dtype=torch.long, device=self.device)
             opp_act_t = torch.tensor([[frame_tuple[2]]], dtype=torch.long, device=self.device)
@@ -140,6 +163,27 @@ class LiveBCAgent:
                 stage_t,
                 hx=self.hidden,
                 return_hidden=True,
+                return_seq=False,
+            )
+        elif self.is_gru and self.gru_window_mode:
+            self.frame_buffer.append(frame_tuple)
+            frames_list = list(self.frame_buffer)
+            cont_np = np.stack([f[0] for f in frames_list], axis=0)
+            self_act_np = np.array([f[1] for f in frames_list], dtype=np.int64)
+            opp_act_np = np.array([f[2] for f in frames_list], dtype=np.int64)
+            stage_np = np.array([f[3] for f in frames_list], dtype=np.int64)
+
+            cont_t = torch.from_numpy(cont_np).unsqueeze(0).to(self.device)
+            self_act_t = torch.from_numpy(self_act_np).unsqueeze(0).to(self.device)
+            opp_act_t = torch.from_numpy(opp_act_np).unsqueeze(0).to(self.device)
+            stage_t = torch.from_numpy(stage_np).unsqueeze(0).to(self.device)
+            outputs = self.model(
+                cont_t,
+                self_act_t,
+                opp_act_t,
+                stage_t,
+                hx=None,
+                return_hidden=False,
                 return_seq=False,
             )
         else:
@@ -163,17 +207,32 @@ class LiveBCAgent:
         cstick_logits = outputs["cstick_logits"][0]
         button_logits = outputs["button_logits"][0]
 
+        # Deterministic button thresholding eliminates 60 FPS Bernoulli jitter
+        btn_probs = torch.sigmoid(button_logits)
+        thresholds = torch.tensor(
+            [
+                self.button_threshold,
+                self.button_threshold,
+                self.button_threshold,
+                self.button_threshold,
+                self.shield_threshold,
+            ],
+            device=btn_probs.device,
+            dtype=btn_probs.dtype,
+        )
+        btn_vec = (btn_probs >= thresholds).to(torch.int64).cpu().numpy()
+
         if self.sample:
             main_probs = torch.softmax(main_logits / self.temperature, dim=-1)
-            cstick_probs = torch.softmax(cstick_logits / self.temperature, dim=-1)
-            btn_probs = torch.sigmoid(button_logits / self.temperature)
             main_cls = int(torch.multinomial(main_probs, num_samples=1).item())
-            cstick_cls = int(torch.multinomial(cstick_probs, num_samples=1).item())
-            btn_vec = torch.bernoulli(btn_probs).to(torch.int64).cpu().numpy()
+            if self.sample_cstick:
+                cstick_probs = torch.softmax(cstick_logits / self.temperature, dim=-1)
+                cstick_cls = int(torch.multinomial(cstick_probs, num_samples=1).item())
+            else:
+                cstick_cls = int(cstick_logits.argmax(dim=-1).item())
         else:
             main_cls = int(main_logits.argmax(dim=-1).item())
             cstick_cls = int(cstick_logits.argmax(dim=-1).item())
-            btn_vec = (torch.sigmoid(button_logits) >= 0.5).to(torch.int64).cpu().numpy()
 
         return decode_controller(main_cls, cstick_cls, btn_vec)
 
@@ -232,8 +291,24 @@ class _MockController:
         self.flushes += 1
 
 
-def run_dry_run(checkpoint_path: Path, sample: bool = False, temperature: float = 1.0) -> None:
-    agent = LiveBCAgent(checkpoint_path=checkpoint_path, sample=sample, temperature=temperature)
+def run_dry_run(
+    checkpoint_path: Path,
+    sample: bool = True,
+    sample_cstick: bool = False,
+    temperature: float = 0.6,
+    button_threshold: float = 0.50,
+    shield_threshold: float = 0.65,
+    gru_window_mode: Optional[bool] = None,
+) -> None:
+    agent = LiveBCAgent(
+        checkpoint_path=checkpoint_path,
+        sample=sample,
+        sample_cstick=sample_cstick,
+        temperature=temperature,
+        button_threshold=button_threshold,
+        shield_threshold=shield_threshold,
+        gru_window_mode=gru_window_mode,
+    )
     ctrl = _MockController()
 
     for frame_idx in range(30):
@@ -273,6 +348,7 @@ def run_dry_run(checkpoint_path: Path, sample: bool = False, temperature: float 
             action=SimpleNamespace(value=14),
         )
         gs = SimpleNamespace(
+            frame=frame_idx,
             stage=melee.Stage.BATTLEFIELD,
             players={1: me_player, 2: opp_player},
         )
@@ -282,9 +358,9 @@ def run_dry_run(checkpoint_path: Path, sample: bool = False, temperature: float 
     assert ctrl.flushes == 30
     assert len(ctrl.main_history) == 30 and len(ctrl.c_history) == 30
     print(
-        f"Dry-run PASSED (30 frames): sample_main={ctrl.main_history[0]}, "
-        f"last_main={ctrl.main_history[-1]}, last_c={ctrl.c_history[-1]}, "
-        f"last_buttons={ctrl.buttons_history[-1]}"
+        f"Dry-run PASSED (30 frames, gru_window_mode={agent.gru_window_mode}): "
+        f"sample_main={ctrl.main_history[0]}, last_main={ctrl.main_history[-1]}, "
+        f"last_c={ctrl.c_history[-1]}, last_buttons={ctrl.buttons_history[-1]}"
     )
 
 
@@ -322,11 +398,26 @@ def _patch_dolphin_speed_configs(dolphin_config_dir: Path, emulation_speed: floa
         gfx_cp.write(f)
 
 
-def _evaluate_vs_cpu_via_wsl(
+def _empty_match_result(status: str, stage: str = "", elapsed_sec: float = 0.0) -> Dict[str, Any]:
+    return {
+        "stage": stage,
+        "cpu_stocks_taken": 0,
+        "cpu_stocks_lost": 0,
+        "cpu_match_won": 0,
+        "cpu_match_frames": 0,
+        "cpu_damage_dealt": 0.0,
+        "cpu_damage_taken": 0.0,
+        "cpu_self_destructs": 0,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": status,
+        "elapsed_sec": round(elapsed_sec, 2),
+        "effective_speed_x": 0.0,
+    }
+
+
+def _build_wsl_common_args(
     checkpoint_path: Path,
     iso_path: str,
-    wsl_distro: str,
-    wsl_python: str,
     wsl_dolphin_path: str,
     port: int,
     opponent_port: int,
@@ -334,18 +425,19 @@ def _evaluate_vs_cpu_via_wsl(
     opponent_char: str,
     stage: str,
     sample: bool,
+    sample_cstick: bool,
     temperature: float,
+    button_threshold: float,
+    shield_threshold: float,
+    gru_window_mode: Optional[bool],
     max_match_frames: int,
     menu_timeout_sec: float,
     emulation_speed: float,
     use_exi_inputs: bool,
     enable_ffw: bool,
-) -> Dict[str, Any]:
-    """Dispatch single-match CPU evaluation to WSL2 running vladfi1 ExiAI Dolphin."""
-    project_root_wsl = _win_to_wsl_path(str(Path(__file__).resolve().parent.parent))
+) -> List[str]:
     ckpt_wsl = _win_to_wsl_path(str(checkpoint_path.resolve()))
     iso_wsl = _win_to_wsl_path(iso_path)
-
     py_args = [
         "-u",
         "-m",
@@ -370,6 +462,10 @@ def _evaluate_vs_cpu_via_wsl(
         stage,
         "--temperature",
         str(temperature),
+        "--button-threshold",
+        str(button_threshold),
+        "--shield-threshold",
+        str(shield_threshold),
         "--max-match-frames",
         str(max_match_frames),
         "--menu-timeout-sec",
@@ -378,17 +474,69 @@ def _evaluate_vs_cpu_via_wsl(
         "Null",
         "--emulation-speed",
         str(emulation_speed),
-        "--single-match",
+        "--sample" if sample else "--no-sample",
+        "--sample-cstick" if sample_cstick else "--no-sample-cstick",
     ]
-    if sample:
-        py_args.append("--sample")
+    if gru_window_mode is True:
+        py_args.append("--gru-window-mode")
+    elif gru_window_mode is False:
+        py_args.append("--no-gru-window-mode")
     if use_exi_inputs:
         py_args.append("--use-exi-inputs")
     if enable_ffw:
         py_args.append("--enable-ffw")
+    return py_args
+
+
+def _evaluate_vs_cpu_via_wsl(
+    checkpoint_path: Path,
+    iso_path: str,
+    wsl_distro: str,
+    wsl_python: str,
+    wsl_dolphin_path: str,
+    port: int,
+    opponent_port: int,
+    cpu_level: int,
+    opponent_char: str,
+    stage: str,
+    sample: bool,
+    sample_cstick: bool,
+    temperature: float,
+    button_threshold: float,
+    shield_threshold: float,
+    gru_window_mode: Optional[bool],
+    max_match_frames: int,
+    menu_timeout_sec: float,
+    emulation_speed: float,
+    use_exi_inputs: bool,
+    enable_ffw: bool,
+) -> Dict[str, Any]:
+    """Dispatch single-match CPU evaluation to WSL2 running vladfi1 ExiAI Dolphin."""
+    project_root_wsl = _win_to_wsl_path(str(Path(__file__).resolve().parent.parent))
+    py_args = _build_wsl_common_args(
+        checkpoint_path=checkpoint_path,
+        iso_path=iso_path,
+        wsl_dolphin_path=wsl_dolphin_path,
+        port=port,
+        opponent_port=opponent_port,
+        cpu_level=cpu_level,
+        opponent_char=opponent_char,
+        stage=stage,
+        sample=sample,
+        sample_cstick=sample_cstick,
+        temperature=temperature,
+        button_threshold=button_threshold,
+        shield_threshold=shield_threshold,
+        gru_window_mode=gru_window_mode,
+        max_match_frames=max_match_frames,
+        menu_timeout_sec=menu_timeout_sec,
+        emulation_speed=emulation_speed,
+        use_exi_inputs=use_exi_inputs,
+        enable_ffw=enable_ffw,
+    )
+    py_args.append("--single-match")
 
     quoted_args = " ".join(shlex.quote(a) for a in py_args)
-    # Expand ~ inside WSL shell for python path (keep args quoted; expand ~ inside python for dolphin path)
     bash_cmd = f"cd {shlex.quote(project_root_wsl)} && {wsl_python} {quoted_args}"
     proc = subprocess.run(
         ["wsl", "-d", wsl_distro, "--", "bash", "-lc", bash_cmd],
@@ -404,15 +552,7 @@ def _evaluate_vs_cpu_via_wsl(
 
     err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
     print(f"WSL ExiAI eval error (rc={proc.returncode}): {' | '.join(err_tail)}")
-    return {
-        "cpu_stocks_taken": 0,
-        "cpu_stocks_lost": 0,
-        "cpu_match_won": 0,
-        "cpu_match_frames": 0,
-        "cpu_eval_status": f"wsl_error_rc{proc.returncode}",
-        "elapsed_sec": 0.0,
-        "effective_speed_x": 0.0,
-    }
+    return _empty_match_result(f"wsl_error_rc{proc.returncode}", stage=stage)
 
 
 def evaluate_vs_cpu(
@@ -425,7 +565,11 @@ def evaluate_vs_cpu(
     opponent_char: str = "MARTH",
     stage: str = "BATTLEFIELD",
     sample: bool = True,
-    temperature: float = 0.8,
+    sample_cstick: bool = False,
+    temperature: float = 0.6,
+    button_threshold: float = 0.50,
+    shield_threshold: float = 0.65,
+    gru_window_mode: Optional[bool] = None,
     max_match_frames: int = 29400,
     menu_timeout_sec: float = 120.0,
     gfx_backend: str = "Null",
@@ -437,8 +581,9 @@ def evaluate_vs_cpu(
     wsl_distro: str = "Ubuntu",
     wsl_python: str = "~/melee-bc-venv/bin/python",
     wsl_dolphin_path: str = "~/slippi-exiai/squashfs-root/AppRun",
+    agent: Optional[LiveBCAgent] = None,
 ) -> Dict[str, Any]:
-    """Launch Dolphin (locally or via WSL2 ExiAI), play one 4-stock match vs CPU, and return stats."""
+    """Launch Dolphin (locally or via WSL2 ExiAI), play one 4-stock match vs CPU, and return detailed stats."""
     if os.name == "nt" and backend == "wsl_exiai":
         return _evaluate_vs_cpu_via_wsl(
             checkpoint_path=checkpoint_path,
@@ -452,7 +597,11 @@ def evaluate_vs_cpu(
             opponent_char=opponent_char,
             stage=stage,
             sample=sample,
+            sample_cstick=sample_cstick,
             temperature=temperature,
+            button_threshold=button_threshold,
+            shield_threshold=shield_threshold,
+            gru_window_mode=gru_window_mode,
             max_match_frames=max_match_frames,
             menu_timeout_sec=menu_timeout_sec,
             emulation_speed=emulation_speed,
@@ -460,7 +609,19 @@ def evaluate_vs_cpu(
             enable_ffw=enable_ffw,
         )
 
-    agent = LiveBCAgent(checkpoint_path=checkpoint_path, sample=sample, temperature=temperature)
+    if agent is None:
+        agent = LiveBCAgent(
+            checkpoint_path=checkpoint_path,
+            sample=sample,
+            sample_cstick=sample_cstick,
+            temperature=temperature,
+            button_threshold=button_threshold,
+            shield_threshold=shield_threshold,
+            gru_window_mode=gru_window_mode,
+        )
+    else:
+        agent.reset()
+
     self_char = getattr(melee.Character, str(agent.char_info["libmelee_name"]))
     opp_char = _resolve_enum_by_name(melee.Character, opponent_char)
     stage_enum = _resolve_enum_by_name(melee.Stage, stage)
@@ -499,9 +660,18 @@ def evaluate_vs_cpu(
     mh_self = melee.MenuHelper() if use_instance_mh else None
     mh_opp = melee.MenuHelper() if use_instance_mh else None
 
-    in_match = False
+    seen_in_game = False
+    active_started = False
     last_self_stocks = 4
     last_opp_stocks = 4
+    prev_self_pct = 0.0
+    prev_opp_pct = 0.0
+    prev_self_action = -1
+    damage_dealt = 0.0
+    damage_taken = 0.0
+    self_destructs = 0
+    air_dodge_entries = 0
+    last_self_damaged_frame: Optional[int] = None
     match_frames = 0
     menu_start_time = time.monotonic()
     match_start_wall: Optional[float] = None
@@ -514,81 +684,83 @@ def evaluate_vs_cpu(
         console.run(**run_kwargs)
 
         if not console.connect():
-            return {
-                "cpu_stocks_taken": 0,
-                "cpu_stocks_lost": 0,
-                "cpu_match_won": 0,
-                "cpu_match_frames": 0,
-                "cpu_eval_status": "connect_error",
-                "elapsed_sec": 0.0,
-                "effective_speed_x": 0.0,
-            }
+            return _empty_match_result("connect_error", stage=stage)
         if not controller_self.connect() or not controller_opp.connect():
-            return {
-                "cpu_stocks_taken": 0,
-                "cpu_stocks_lost": 0,
-                "cpu_match_won": 0,
-                "cpu_match_frames": 0,
-                "cpu_eval_status": "controller_error",
-                "elapsed_sec": 0.0,
-                "effective_speed_x": 0.0,
-            }
+            return _empty_match_result("controller_error", stage=stage)
 
         while True:
             gamestate = console.step()
             if gamestate is None:
-                if not in_match and (time.monotonic() - menu_start_time) > menu_timeout_sec:
-                    return {
-                        "cpu_stocks_taken": 0,
-                        "cpu_stocks_lost": 0,
-                        "cpu_match_won": 0,
-                        "cpu_match_frames": 0,
-                        "cpu_eval_status": "menu_timeout",
-                        "elapsed_sec": round(time.monotonic() - menu_start_time, 2),
-                        "effective_speed_x": 0.0,
-                    }
+                if not seen_in_game and (time.monotonic() - menu_start_time) > menu_timeout_sec:
+                    return _empty_match_result("menu_timeout", stage=stage, elapsed_sec=time.monotonic() - menu_start_time)
                 continue
 
             if gamestate.menu_state in (melee.Menu.IN_GAME, melee.Menu.SUDDEN_DEATH):
-                if port in gamestate.players and opponent_port in gamestate.players:
-                    if not in_match:
-                        agent.reset()
-                        in_match = True
-                        last_self_stocks = 4
-                        last_opp_stocks = 4
-                        match_frames = 0
-                        match_start_wall = time.monotonic()
+                seen_in_game = True
+                cur_frame = int(getattr(gamestate, "frame", -123))
 
-                    if getattr(gamestate, "frame", -123) >= -123:
-                        last_self_stocks = int(gamestate.players[port].stock)
-                        last_opp_stocks = int(gamestate.players[opponent_port].stock)
-
-                    decoded = agent.step(gamestate, self_port=port, opp_port=opponent_port)
-                    apply_action_to_controller(controller_self, decoded)
-                    if blocking_input or using_exi:
-                        controller_opp.flush()
-                    match_frames += 1
-
-                    if last_self_stocks <= 0 or last_opp_stocks <= 0 or match_frames >= max_match_frames:
-                        break
-                else:
+                # Gate inference on frame >= 0 (skip 3-2-1-GO countdown frames stripped during ingest)
+                if cur_frame < 0 or port not in gamestate.players or opponent_port not in gamestate.players:
+                    agent.reset()
                     controller_self.release_all()
                     controller_self.flush()
                     if blocking_input or using_exi:
                         controller_opp.flush()
+                    continue
+
+                me = gamestate.players[port]
+                opp = gamestate.players[opponent_port]
+                cur_self_stocks = int(me.stock)
+                cur_opp_stocks = int(opp.stock)
+                cur_self_pct = float(me.percent)
+                cur_opp_pct = float(opp.percent)
+                cur_self_action = _get_action_id(me)
+
+                if not active_started:
+                    agent.reset()
+                    active_started = True
+                    match_start_wall = time.monotonic()
+                    last_self_stocks = cur_self_stocks
+                    last_opp_stocks = cur_opp_stocks
+                    prev_self_pct = cur_self_pct
+                    prev_opp_pct = cur_opp_pct
+                    prev_self_action = cur_self_action
+                    last_self_damaged_frame = None
+                else:
+                    if cur_opp_stocks == last_opp_stocks and cur_opp_pct > prev_opp_pct:
+                        damage_dealt += cur_opp_pct - prev_opp_pct
+                    if cur_self_stocks == last_self_stocks and cur_self_pct > prev_self_pct:
+                        delta = cur_self_pct - prev_self_pct
+                        damage_taken += delta
+                        if delta > 0.01:
+                            last_self_damaged_frame = cur_frame
+                    if cur_self_stocks < last_self_stocks:
+                        dropped = last_self_stocks - cur_self_stocks
+                        if last_self_damaged_frame is None or (cur_frame - last_self_damaged_frame) > SD_DAMAGE_WINDOW_FRAMES:
+                            self_destructs += dropped
+                        last_self_damaged_frame = None
+                    if cur_self_action == AIRDODGE_ACTION_ID and prev_self_action != AIRDODGE_ACTION_ID:
+                        air_dodge_entries += 1
+
+                    last_self_stocks = cur_self_stocks
+                    last_opp_stocks = cur_opp_stocks
+                    prev_self_pct = cur_self_pct
+                    prev_opp_pct = cur_opp_pct
+                    prev_self_action = cur_self_action
+
+                decoded = agent.step(gamestate, self_port=port, opp_port=opponent_port)
+                apply_action_to_controller(controller_self, decoded)
+                if blocking_input or using_exi:
+                    controller_opp.flush()
+                match_frames += 1
+
+                if last_self_stocks <= 0 or last_opp_stocks <= 0 or match_frames >= max_match_frames:
+                    break
             else:
-                if in_match:
+                if active_started:
                     break
                 if (time.monotonic() - menu_start_time) > menu_timeout_sec:
-                    return {
-                        "cpu_stocks_taken": 0,
-                        "cpu_stocks_lost": 0,
-                        "cpu_match_won": 0,
-                        "cpu_match_frames": 0,
-                        "cpu_eval_status": "menu_timeout",
-                        "elapsed_sec": round(time.monotonic() - menu_start_time, 2),
-                        "effective_speed_x": 0.0,
-                    }
+                    return _empty_match_result("menu_timeout", stage=stage, elapsed_sec=time.monotonic() - menu_start_time)
 
                 _call_menu_helper(
                     mh_self,
@@ -620,23 +792,166 @@ def evaluate_vs_cpu(
 
     elapsed_sec = round(time.monotonic() - match_start_wall, 2) if match_start_wall is not None else 0.0
     effective_speed_x = round((match_frames / 60.0) / max(elapsed_sec, 1e-6), 2) if match_frames > 0 else 0.0
+    air_dodges_per_min = round(air_dodge_entries / max(match_frames / 3600.0, 1e-6), 2) if match_frames > 0 else 0.0
     ended_normally = last_self_stocks <= 0 or last_opp_stocks <= 0
     return {
+        "stage": stage,
         "cpu_stocks_taken": max(0, 4 - last_opp_stocks),
         "cpu_stocks_lost": max(0, 4 - last_self_stocks),
         "cpu_match_won": int(last_opp_stocks <= 0 and last_self_stocks > 0),
         "cpu_match_frames": match_frames,
+        "cpu_damage_dealt": round(damage_dealt, 1),
+        "cpu_damage_taken": round(damage_taken, 1),
+        "cpu_self_destructs": int(self_destructs),
+        "cpu_air_dodges_per_min": air_dodges_per_min,
         "cpu_eval_status": "ok" if ended_normally else "timeout",
         "elapsed_sec": elapsed_sec,
         "effective_speed_x": effective_speed_x,
     }
 
 
+def evaluate_benchmark(
+    checkpoint_path: Path,
+    iso_path: str,
+    stages: Sequence[str] = ("BATTLEFIELD", "FINAL_DESTINATION", "YOSHIS_STORY"),
+    num_matches: int = 5,
+    dolphin_path: str = r"C:\Users\aiden\AppData\Roaming\Slippi Launcher\netplay",
+    port: int = 1,
+    opponent_port: int = 2,
+    cpu_level: int = 3,
+    opponent_char: str = "MARTH",
+    sample: bool = True,
+    sample_cstick: bool = False,
+    temperature: float = 0.6,
+    button_threshold: float = 0.50,
+    shield_threshold: float = 0.65,
+    gru_window_mode: Optional[bool] = None,
+    max_match_frames: int = 29400,
+    menu_timeout_sec: float = 120.0,
+    gfx_backend: str = "Null",
+    emulation_speed: float = 0.0,
+    blocking_input: bool = False,
+    use_exi_inputs: bool = False,
+    enable_ffw: bool = False,
+    backend: str = "local",
+    wsl_distro: str = "Ubuntu",
+    wsl_python: str = "~/melee-bc-venv/bin/python",
+    wsl_dolphin_path: str = "~/slippi-exiai/squashfs-root/AppRun",
+) -> Dict[str, Any]:
+    """Run num_matches across stages and return averaged gameplay metrics + per-match results."""
+    stage_list = list(stages) if stages else ["BATTLEFIELD"]
+    if os.name == "nt" and backend == "wsl_exiai":
+        project_root_wsl = _win_to_wsl_path(str(Path(__file__).resolve().parent.parent))
+        py_args = _build_wsl_common_args(
+            checkpoint_path=checkpoint_path,
+            iso_path=iso_path,
+            wsl_dolphin_path=wsl_dolphin_path,
+            port=port,
+            opponent_port=opponent_port,
+            cpu_level=cpu_level,
+            opponent_char=opponent_char,
+            stage=stage_list[0],
+            sample=sample,
+            sample_cstick=sample_cstick,
+            temperature=temperature,
+            button_threshold=button_threshold,
+            shield_threshold=shield_threshold,
+            gru_window_mode=gru_window_mode,
+            max_match_frames=max_match_frames,
+            menu_timeout_sec=menu_timeout_sec,
+            emulation_speed=emulation_speed,
+            use_exi_inputs=use_exi_inputs,
+            enable_ffw=enable_ffw,
+        )
+        py_args.extend(["--benchmark", "--num-matches", str(num_matches), "--benchmark-stages", *stage_list])
+        quoted_args = " ".join(shlex.quote(a) for a in py_args)
+        bash_cmd = f"cd {shlex.quote(project_root_wsl)} && {wsl_python} {quoted_args}"
+        proc = subprocess.run(
+            ["wsl", "-d", wsl_distro, "--", "bash", "-lc", bash_cmd],
+            capture_output=True,
+            text=True,
+        )
+        for line in proc.stdout.splitlines():
+            if line.startswith("Match "):
+                print(line)
+        for line in reversed(proc.stdout.splitlines()):
+            marker = "Benchmark result:"
+            if marker in line:
+                return json.loads(line.split(marker, 1)[1].strip())
+        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-5:]
+        raise RuntimeError(f"WSL benchmark failed (rc={proc.returncode}): {' | '.join(err_tail)}")
+
+    agent = LiveBCAgent(
+        checkpoint_path=checkpoint_path,
+        sample=sample,
+        sample_cstick=sample_cstick,
+        temperature=temperature,
+        button_threshold=button_threshold,
+        shield_threshold=shield_threshold,
+        gru_window_mode=gru_window_mode,
+    )
+    matches: List[Dict[str, Any]] = []
+    for i in range(int(num_matches)):
+        st = stage_list[i % len(stage_list)]
+        res = evaluate_vs_cpu(
+            checkpoint_path=checkpoint_path,
+            iso_path=iso_path,
+            dolphin_path=dolphin_path,
+            port=port,
+            opponent_port=opponent_port,
+            cpu_level=cpu_level,
+            opponent_char=opponent_char,
+            stage=st,
+            sample=sample,
+            sample_cstick=sample_cstick,
+            temperature=temperature,
+            button_threshold=button_threshold,
+            shield_threshold=shield_threshold,
+            gru_window_mode=gru_window_mode,
+            max_match_frames=max_match_frames,
+            menu_timeout_sec=menu_timeout_sec,
+            gfx_backend=gfx_backend,
+            emulation_speed=emulation_speed,
+            blocking_input=blocking_input,
+            use_exi_inputs=use_exi_inputs,
+            enable_ffw=enable_ffw,
+            backend="local",
+            agent=agent,
+        )
+        matches.append(res)
+        print(
+            f"Match {i + 1}/{num_matches} ({st}): stocks={res['cpu_stocks_taken']}-{res['cpu_stocks_lost']} "
+            f"dmg={res['cpu_damage_dealt']:.0f}/{res['cpu_damage_taken']:.0f} "
+            f"sd={res['cpu_self_destructs']} ad/m={res['cpu_air_dodges_per_min']:.1f} "
+            f"({res['cpu_match_frames']}f, {res['effective_speed_x']:.1f}x, {res['cpu_eval_status']})"
+        )
+
+    n = max(len(matches), 1)
+    summary = {
+        "num_matches": len(matches),
+        "gru_window_mode": agent.gru_window_mode,
+        "stocks_taken": round(sum(m["cpu_stocks_taken"] for m in matches) / n, 3),
+        "stocks_lost": round(sum(m["cpu_stocks_lost"] for m in matches) / n, 3),
+        "win_rate": round(sum(m["cpu_match_won"] for m in matches) / n, 3),
+        "damage_dealt": round(sum(m["cpu_damage_dealt"] for m in matches) / n, 1),
+        "damage_taken": round(sum(m["cpu_damage_taken"] for m in matches) / n, 1),
+        "self_destructs": round(sum(m["cpu_self_destructs"] for m in matches) / n, 3),
+        "air_dodges_per_min": round(sum(m["cpu_air_dodges_per_min"] for m in matches) / n, 2),
+        "avg_match_frames": round(sum(m["cpu_match_frames"] for m in matches) / n, 1),
+        "avg_speed_x": round(sum(m["effective_speed_x"] for m in matches) / n, 2),
+    }
+    return {"summary": summary, "matches": matches}
+
+
 def run_live(args: argparse.Namespace) -> None:
     agent = LiveBCAgent(
         checkpoint_path=args.checkpoint,
         sample=args.sample,
+        sample_cstick=args.sample_cstick,
         temperature=args.temperature,
+        button_threshold=args.button_threshold,
+        shield_threshold=args.shield_threshold,
+        gru_window_mode=args.gru_window_mode,
     )
     self_char = getattr(melee.Character, str(agent.char_info["libmelee_name"]))
     opp_char = _resolve_enum_by_name(melee.Character, args.opponent_char)
@@ -670,15 +985,19 @@ def run_live(args: argparse.Namespace) -> None:
                 continue
 
             if gamestate.menu_state in (melee.Menu.IN_GAME, melee.Menu.SUDDEN_DEATH):
+                cur_frame = int(getattr(gamestate, "frame", -123))
+                if cur_frame < 0 or args.port not in gamestate.players or args.opponent_port not in gamestate.players:
+                    agent.reset()
+                    in_match = False
+                    controller_self.release_all()
+                    controller_self.flush()
+                    continue
+
                 if not in_match:
                     agent.reset()
                     in_match = True
-                if args.port in gamestate.players and args.opponent_port in gamestate.players:
-                    decoded = agent.step(gamestate, self_port=args.port, opp_port=args.opponent_port)
-                    apply_action_to_controller(controller_self, decoded)
-                else:
-                    controller_self.release_all()
-                    controller_self.flush()
+                decoded = agent.step(gamestate, self_port=args.port, opp_port=args.opponent_port)
+                apply_action_to_controller(controller_self, decoded)
             else:
                 if in_match:
                     agent.reset()
@@ -725,11 +1044,18 @@ def main() -> None:
     parser.add_argument("--opponent-char", type=str, default=None)
     parser.add_argument("--stage", type=str, default=None)
     parser.add_argument("--sample", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--sample-cstick", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--button-threshold", type=float, default=None)
+    parser.add_argument("--shield-threshold", type=float, default=None)
+    parser.add_argument("--gru-window-mode", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--max-match-frames", type=int, default=None)
     parser.add_argument("--menu-timeout-sec", type=float, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--single-match", action="store_true")
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--num-matches", type=int, default=None)
+    parser.add_argument("--benchmark-stages", nargs="+", default=None)
     parser.add_argument("--gfx-backend", type=str, default=None)
     parser.add_argument("--emulation-speed", type=float, default=None)
     parser.add_argument("--blocking-input", action=argparse.BooleanOptionalAction, default=None)
@@ -762,10 +1088,20 @@ def main() -> None:
     args.cpu_level = int(_pick(args.cpu_level, "cpu_level", 3))
     args.opponent_char = str(_pick(args.opponent_char, "opponent_char", "MARTH"))
     args.stage = str(_pick(args.stage, "stage", "BATTLEFIELD"))
-    args.sample = bool(_pick(args.sample, "sample", False))
-    args.temperature = float(_pick(args.temperature, "temperature", 1.0))
+    args.sample = bool(_pick(args.sample, "sample", True))
+    args.sample_cstick = bool(_pick(args.sample_cstick, "sample_cstick", False))
+    args.temperature = float(_pick(args.temperature, "temperature", 0.6))
+    args.button_threshold = float(_pick(args.button_threshold, "button_threshold", 0.50))
+    args.shield_threshold = float(_pick(args.shield_threshold, "shield_threshold", 0.65))
+    # Preserve explicit None so LiveBCAgent can auto-select window mode by checkpoint type
+    if args.gru_window_mode is None and "gru_window_mode" in cfg_eval:
+        args.gru_window_mode = cfg_eval["gru_window_mode"]
     args.max_match_frames = int(_pick(args.max_match_frames, "max_match_frames", 29400))
     args.menu_timeout_sec = float(_pick(args.menu_timeout_sec, "menu_timeout_sec", 120.0))
+    args.num_matches = int(_pick(args.num_matches, "benchmark_matches", 5))
+    args.benchmark_stages = _pick(
+        args.benchmark_stages, "benchmark_stages", ["BATTLEFIELD", "FINAL_DESTINATION", "YOSHIS_STORY"]
+    )
     args.gfx_backend = str(_pick(args.gfx_backend, "gfx_backend", "Null"))
     args.emulation_speed = float(_pick(args.emulation_speed, "emulation_speed", 0.0))
     args.blocking_input = bool(_pick(args.blocking_input, "blocking_input", False))
@@ -779,7 +1115,47 @@ def main() -> None:
     )
 
     if args.dry_run:
-        run_dry_run(args.checkpoint, sample=args.sample, temperature=args.temperature)
+        run_dry_run(
+            args.checkpoint,
+            sample=args.sample,
+            sample_cstick=args.sample_cstick,
+            temperature=args.temperature,
+            button_threshold=args.button_threshold,
+            shield_threshold=args.shield_threshold,
+            gru_window_mode=args.gru_window_mode,
+        )
+    elif args.benchmark:
+        if not args.iso_path:
+            raise SystemExit("--benchmark requires --iso-path (or --config with eval_live.iso_path)")
+        result = evaluate_benchmark(
+            checkpoint_path=args.checkpoint,
+            iso_path=args.iso_path,
+            stages=args.benchmark_stages,
+            num_matches=args.num_matches,
+            dolphin_path=args.dolphin_path,
+            port=args.port,
+            opponent_port=args.opponent_port,
+            cpu_level=args.cpu_level,
+            opponent_char=args.opponent_char,
+            sample=args.sample,
+            sample_cstick=args.sample_cstick,
+            temperature=args.temperature,
+            button_threshold=args.button_threshold,
+            shield_threshold=args.shield_threshold,
+            gru_window_mode=args.gru_window_mode,
+            max_match_frames=args.max_match_frames,
+            menu_timeout_sec=args.menu_timeout_sec,
+            gfx_backend=args.gfx_backend,
+            emulation_speed=args.emulation_speed,
+            blocking_input=args.blocking_input,
+            use_exi_inputs=args.use_exi_inputs,
+            enable_ffw=args.enable_ffw,
+            backend=args.backend,
+            wsl_distro=args.wsl_distro,
+            wsl_python=args.wsl_python,
+            wsl_dolphin_path=args.wsl_dolphin_path,
+        )
+        print("Benchmark result:", json.dumps(result))
     elif args.single_match:
         if not args.iso_path:
             raise SystemExit("--single-match requires --iso-path (or --config with eval_live.iso_path)")
@@ -793,7 +1169,11 @@ def main() -> None:
             opponent_char=args.opponent_char,
             stage=args.stage,
             sample=args.sample,
+            sample_cstick=args.sample_cstick,
             temperature=args.temperature,
+            button_threshold=args.button_threshold,
+            shield_threshold=args.shield_threshold,
+            gru_window_mode=args.gru_window_mode,
             max_match_frames=args.max_match_frames,
             menu_timeout_sec=args.menu_timeout_sec,
             gfx_backend=args.gfx_backend,

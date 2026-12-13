@@ -31,9 +31,13 @@ model:
 train:
   batch_size: 512
   gru_batch_size: 64
+  full_train_batch_size: 128
+  full_train_epochs: 5
   epochs_per_batch: 2
   max_steps_per_batch: 300
   lr: 3.0e-4
+  min_lr: 3.0e-5
+  warmup_frac: 0.05
   weight_decay: 1.0e-4
   grad_clip_norm: 1.0
   loss_weights:
@@ -58,8 +62,17 @@ eval_live:
   cpu_level: 3
   opponent_char: MARTH
   stage: BATTLEFIELD
+  benchmark_stages:
+    - BATTLEFIELD
+    - FINAL_DESTINATION
+    - YOSHIS_STORY
+  benchmark_matches: 5
   sample: true
-  temperature: 0.8
+  sample_cstick: false
+  temperature: 0.6
+  button_threshold: 0.50
+  shield_threshold: 0.65
+  gru_window_mode: true
   max_match_frames: 29400
   menu_timeout_sec: 120.0
   gfx_backend: "Null"

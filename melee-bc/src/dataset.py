@@ -171,6 +171,7 @@ def iter_sequence_batches(
     batch_size: int,
     shuffle: bool,
     max_steps: Optional[int] = None,
+    random_phase: bool = False,
 ) -> Iterator[Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]]:
     """Yield vectorized (B, L, ...) sequence batches without Python per-item overhead."""
     if shuffle:
@@ -178,6 +179,19 @@ def iter_sequence_batches(
             n_draw = int(max_steps) * int(batch_size)
             rand_idx = torch.randint(0, int(store.all_valid_starts.shape[0]), (n_draw,))
             starts = store.all_valid_starts[rand_idx]
+        elif random_phase:
+            parts: List[torch.Tensor] = []
+            seq_len = store.seq_len
+            for r_start, r_end in store.replay_ranges:
+                max_last = r_end - seq_len
+                if max_last < r_start:
+                    continue
+                max_off = min(seq_len - 1, max_last - r_start)
+                off = int(torch.randint(0, max_off + 1, (1,)).item()) if max_off > 0 else 0
+                parts.append(torch.arange(r_start + off, max_last + 1, seq_len, dtype=torch.int64))
+            all_phase_starts = torch.cat(parts, dim=0)
+            perm = torch.randperm(int(all_phase_starts.shape[0]))
+            starts = all_phase_starts[perm]
         else:
             perm = torch.randperm(int(store.non_overlapping_starts.shape[0]))
             starts = store.non_overlapping_starts[perm]
