@@ -77,12 +77,12 @@ def _read_benchmarks(state_dir: Path) -> List[Dict[str, Any]]:
 
 
 def collect_data(state_dir: Path) -> Dict[str, Any]:
-    # Restrained editorial palette: muted ink for older baselines, deep charcoal for v2, vermilion for latest active phase
+    # Restrained dark-mode editorial palette: neutral grays for older baselines, off-white for v2, warm terracotta for latest active phase
     bc_runs = [
-        ("Phase A · v1 Cosine", "#9a9890", False, state_dir / "full_train_v1_metrics.csv"),
-        ("Phase B · v2 Stateful", "#1c1c1a", False, state_dir / "full_train_v2_metrics.csv"),
-        ("Phase C · Pretrain", "#b86b2a", True, state_dir / "pretrain_metrics.csv"),
-        ("Phase C · Ganon FT", "#c84628", False, state_dir / "finetune_metrics.csv"),
+        ("Phase A · v1 Cosine", "#73716a", False, state_dir / "full_train_v1_metrics.csv"),
+        ("Phase B · v2 Stateful", "#e8e6e1", False, state_dir / "full_train_v2_metrics.csv"),
+        ("Phase C · Pretrain", "#d49448", True, state_dir / "pretrain_metrics.csv"),
+        ("Phase C · Ganon FT", "#e05a3a", False, state_dir / "finetune_metrics.csv"),
     ]
     full_runs = []
     for label, color, dashed, path in bc_runs:
@@ -107,24 +107,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <title>Ganondorf AI — Training Log</title>
 <style>
   :root {
-    --paper: #f8f7f4;
-    --ink: #161614;
-    --ink-2: #575650;
-    --ink-3: #8c8a82;
-    --rule: #dfddd6;
-    --grid: #eceae3;
-    --signal: #c84628;
-    --sage: #2b6b4f;
-    --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    --bg: #111110;
+    --ink: #eae8e3;
+    --ink-2: #a09d95;
+    --ink-3: #6e6c65;
+    --rule: #252420;
+    --grid: #1c1b18;
+    --signal: #e05a3a;
+    --sage: #4ea87f;
     --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: var(--paper); color: var(--ink); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
-  body { font-size: 14px; line-height: 1.5; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+  body { font-size: 14px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 
   .page { max-width: 1120px; margin: 0 auto; padding: 36px 28px 72px; }
 
-  /* Editorial header — no box, just clean alignment and a hairline rule */
+  /* Clean header — no boxes, just alignment and a hairline */
   .masthead {
     display: flex;
     flex-wrap: wrap;
@@ -132,12 +131,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     justify-content: space-between;
     gap: 12px 24px;
     padding-bottom: 14px;
-    border-bottom: 1.5px solid var(--ink);
+    border-bottom: 1px solid var(--rule);
   }
   .masthead h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.015em; }
-  .masthead .meta { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); }
+  .masthead .meta { font-size: 12px; color: var(--ink-3); }
 
-  /* Underline navigation — zero pill buttons */
+  /* Underline navigation — no pill buttons */
   .nav {
     display: flex;
     gap: 24px;
@@ -160,102 +159,98 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .nav button:hover { color: var(--ink); }
   .nav button.active { color: var(--ink); border-bottom-color: var(--signal); }
 
-  /* Inline tabular stat strip — no cards, just vertical hairlines */
+  /* Open inline stat strip — no cards, no borders around metrics */
   .stat-strip {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 0;
-    padding: 10px 0 22px;
+    gap: 20px;
+    padding: 6px 0 26px;
     border-bottom: 1px solid var(--rule);
-    margin-bottom: 30px;
+    margin-bottom: 34px;
   }
-  @media (max-width: 820px) { .stat-strip { grid-template-columns: repeat(2, 1fr); gap: 16px 0; } }
-  .stat { padding: 0 18px; border-left: 1px solid var(--rule); }
-  .stat:first-child { padding-left: 0; border-left: none; }
-  .stat .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); }
+  @media (max-width: 820px) { .stat-strip { grid-template-columns: repeat(2, 1fr); } }
+  .stat { padding: 0; }
+  .stat .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); }
   .stat .v {
-    font-family: var(--mono);
     font-variant-numeric: tabular-nums;
-    font-size: 22px;
+    font-size: 24px;
     font-weight: 600;
     letter-spacing: -0.02em;
     margin: 3px 0 2px;
     color: var(--ink);
   }
   .stat .v.signal { color: var(--signal); }
-  .stat .s { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat .s { font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  /* Sections and asymmetric two-column figure layout */
+  /* Open whitespace layout — zero cards */
   .view { display: none; }
   .view.active { display: block; }
   .row {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 36px 40px;
-    margin-bottom: 38px;
+    gap: 40px 48px;
+    margin-bottom: 44px;
   }
   @media (max-width: 860px) { .row { grid-template-columns: 1fr; } }
   .row.single { grid-template-columns: 1fr; }
 
-  .figure { padding-top: 12px; border-top: 1px solid var(--rule); }
-  .figure h2 { margin: 0 0 2px; font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
-  .figure .caption { margin: 0 0 14px; font-size: 12px; color: var(--ink-3); }
+  .figure { padding: 0; }
+  .figure h2 { margin: 0 0 2px; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); }
+  .figure .caption { margin: 0 0 16px; font-size: 12px; color: var(--ink-3); }
   .chart { width: 100%; position: relative; }
   svg { width: 100%; height: auto; display: block; overflow: visible; }
-  .tick { font-family: var(--mono); font-size: 10.5px; fill: var(--ink-3); font-variant-numeric: tabular-nums; }
-  .direct-label { font-family: var(--sans); font-size: 10.5px; font-weight: 500; }
+  .tick { font-family: var(--sans); font-size: 11px; fill: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .direct-label { font-family: var(--sans); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
 
-  /* Data-dense Tufte table */
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  /* Clean borderless dark table */
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
   thead th {
     font-size: 11px;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--ink-3);
-    padding: 8px 10px 8px 0;
-    border-bottom: 1.5px solid var(--ink);
+    padding: 8px 12px 8px 0;
+    border-bottom: 1px solid var(--ink-3);
     text-align: right;
   }
   tbody td {
-    padding: 8px 10px 8px 0;
+    padding: 9px 12px 9px 0;
     border-bottom: 1px solid var(--rule);
     text-align: right;
-    font-family: var(--mono);
     color: var(--ink);
   }
-  th:nth-child(1), td:nth-child(1), th:nth-child(2), td:nth-child(2) {
-    text-align: left;
-    font-family: var(--sans);
-  }
-  td:nth-child(2) { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
-  tbody tr:hover td { background: rgba(22, 22, 20, 0.03); }
+  th:nth-child(1), td:nth-child(1), th:nth-child(2), td:nth-child(2) { text-align: left; }
+  td:nth-child(2) { color: var(--ink-2); }
+  tbody tr:hover td { background: rgba(255, 255, 255, 0.025); }
   .num-good { color: var(--sage); font-weight: 600; }
   .num-signal { color: var(--signal); font-weight: 600; }
 
   .empty {
-    padding: 26px 0;
+    padding: 20px 0;
     color: var(--ink-2);
     font-size: 13px;
     max-width: 680px;
   }
   .empty code {
-    font-family: var(--mono);
-    font-size: 12px;
+    font-family: var(--sans);
+    font-weight: 500;
     color: var(--ink);
     background: var(--grid);
-    padding: 2px 5px;
-    border-radius: 2px;
+    padding: 1px 6px;
+    border-radius: 3px;
   }
 
   .tip {
     position: fixed;
     pointer-events: none;
-    background: var(--ink);
-    color: var(--paper);
-    padding: 6px 9px;
-    font-family: var(--mono);
-    font-size: 11px;
+    background: #1f1e1b;
+    border: 1px solid var(--rule);
+    color: var(--ink);
+    padding: 6px 10px;
+    font-family: var(--sans);
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
     line-height: 1.45;
     display: none;
     z-index: 50;
@@ -388,7 +383,7 @@ function drawLineChart(elId, seriesList, opts = {}) {
     const t = i / yTicks;
     const yv = minY + t * (maxY - minY);
     const yp = sy(yv);
-    const stroke = i === 0 ? "#161614" : "#eceae3";
+    const stroke = i === 0 ? "#4a4842" : "#22211d";
     const sw = i === 0 ? 1 : 0.8;
     svg += `<line x1="${padL}" y1="${yp.toFixed(1)}" x2="${W - padR}" y2="${yp.toFixed(1)}" stroke="${stroke}" stroke-width="${sw}" />`;
     const fmt = opts.pct ? (yv * 100).toFixed(0) + "%" : yv.toFixed(opts.dec ?? 2);
@@ -452,10 +447,10 @@ function drawHorizBars(elId, rows, pairSpecs) {
   const maxVal = Math.max(1, ...rows.flatMap(r => pairSpecs.map(p => r[p.key] || 0))) * 1.08;
   const sw = v => ((v || 0) / maxVal) * (W - padL - padR);
 
-  let svg = `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#161614" stroke-width="1" />`;
+  let svg = `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#4a4842" stroke-width="1" />`;
   rows.forEach((r, idx) => {
     const y0 = padT + idx * rowH;
-    svg += `<text x="${padL - 10}" y="${(y0 + 18).toFixed(1)}" text-anchor="end" fill="#161614" font-size="11.5" font-weight="500">${r.name}</text>`;
+    svg += `<text x="${padL - 10}" y="${(y0 + 18).toFixed(1)}" text-anchor="end" fill="#eae8e3" font-size="11.5" font-weight="500">${r.name}</text>`;
     pairSpecs.forEach((p, pi) => {
       const v = r[p.key] || 0;
       const bw = Math.max(1, sw(v));
@@ -532,8 +527,8 @@ function drawHorizBars(elId, rows, pairSpecs) {
 
   const inc = DATA.incremental;
   drawLineChart("c-inc-loss", [
-    { label: "Val Loss", short: "Val", color: "#161614", pts: inc.filter(r => r.val_loss_total != null).map(r => ({ x: r.batch_id, y: r.val_loss_total })) },
-    { label: "Train Loss", short: "Train", color: "#9a9890", dashed: true, pts: inc.filter(r => r.train_loss_total != null).map(r => ({ x: r.batch_id, y: r.train_loss_total })) },
+    { label: "Val Loss", short: "Val", color: "#eae8e3", pts: inc.filter(r => r.val_loss_total != null).map(r => ({ x: r.batch_id, y: r.val_loss_total })) },
+    { label: "Train Loss", short: "Train", color: "#73716a", dashed: true, pts: inc.filter(r => r.train_loss_total != null).map(r => ({ x: r.batch_id, y: r.train_loss_total })) },
   ], { xName: "batch", dec: 2 });
 })();
 
@@ -548,13 +543,13 @@ function drawHorizBars(elId, rows, pairSpecs) {
   }));
 
   drawHorizBars("c-bench-dmg", rows, [
-    { key: "dmg_d", label: "Damage Dealt", color: "#2b6b4f", dec: 1 },
-    { key: "dmg_t", label: "Damage Taken", color: "#b8b5ac", dec: 1 },
+    { key: "dmg_d", label: "Damage Dealt", color: "#4ea87f", dec: 1 },
+    { key: "dmg_t", label: "Damage Taken", color: "#6e6c65", dec: 1 },
   ]);
 
   drawHorizBars("c-bench-sd", rows, [
-    { key: "sd", label: "Self-Destructs", color: "#c84628", dec: 2 },
-    { key: "ad", label: "Air-Dodges/min", color: "#8c8a82", dec: 2 },
+    { key: "sd", label: "Self-Destructs", color: "#e05a3a", dec: 2 },
+    { key: "ad", label: "Air-Dodges/min", color: "#6e6c65", dec: 2 },
   ]);
 
   const tbl = document.getElementById("bench-table");
@@ -638,27 +633,27 @@ function drawHorizBars(elId, rows, pairSpecs) {
   });
 
   drawLineChart("c-rl-ret", [
-    mk("reward", "Mean Reward", "Reward", "#c84628"),
-    mk("mean_return", "Mean Return", "Return", "#c84628"),
-    mk("win_rate", "Win Rate", "Win%", "#2b6b4f", true),
+    mk("reward", "Mean Reward", "Reward", "#e05a3a"),
+    mk("mean_return", "Mean Return", "Return", "#e05a3a"),
+    mk("win_rate", "Win Rate", "Win%", "#4ea87f", true),
   ], { xName: xKey, dec: 2 });
 
   drawLineChart("c-rl-stocks", [
-    mk("stocks_taken", "Stocks Taken", "Taken", "#2b6b4f"),
-    mk("stocks_lost", "Stocks Lost", "Lost", "#9a9890"),
-    mk("self_destructs", "Self-Destructs", "SDs", "#c84628", true),
+    mk("stocks_taken", "Stocks Taken", "Taken", "#4ea87f"),
+    mk("stocks_lost", "Stocks Lost", "Lost", "#73716a"),
+    mk("self_destructs", "Self-Destructs", "SDs", "#e05a3a", true),
   ], { xName: xKey, minY: 0, maxY: 4.2, dec: 2 });
 
   drawLineChart("c-rl-dmg", [
-    mk("damage_dealt", "Damage Dealt", "Dealt", "#2b6b4f"),
-    mk("damage_taken", "Damage Taken", "Taken", "#9a9890", true),
+    mk("damage_dealt", "Damage Dealt", "Dealt", "#4ea87f"),
+    mk("damage_taken", "Damage Taken", "Taken", "#73716a", true),
   ], { xName: xKey, minY: 0, dec: 1 });
 
   drawLineChart("c-rl-ppo", [
-    mk("policy_loss", "Policy Loss", "Policy", "#161614"),
-    mk("value_loss", "Value Loss", "Value", "#9a9890"),
-    mk("entropy", "Entropy", "Ent", "#2b6b4f", true),
-    mk("kl_div", "KL Div", "KL", "#c84628", true),
+    mk("policy_loss", "Policy Loss", "Policy", "#eae8e3"),
+    mk("value_loss", "Value Loss", "Value", "#73716a"),
+    mk("entropy", "Entropy", "Ent", "#4ea87f", true),
+    mk("kl_div", "KL Div", "KL", "#e05a3a", true),
   ], { xName: xKey, dec: 3 });
 })();
 </script>
