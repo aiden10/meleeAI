@@ -1,18 +1,18 @@
-"""Generate a self-contained, offline interactive HTML dashboard for BC (Phases A/B/C) and RL metrics.
+"""Generate a clean, offline, Tufte-inspired HTML training report for BC (Phases A/B/C) and RL.
 
 Usage:
     python visualize.py                    # writes dashboard.html
     python visualize.py --open             # writes and opens in default browser
-    python visualize.py --out my_dash.html # custom output path
+    python visualize.py --out report.html  # custom output path
 
-Supported inputs under state/:
-    - metrics.csv                 (v1 incremental GRU batch metrics + CPU evals)
-    - full_train_v1_metrics.csv   (Phase A v1 cosine full-epoch metrics)
-    - full_train_v2_metrics.csv   (Phase B v2 stateful GRU metrics)
-    - pretrain_metrics.csv        (Phase C multi-character pretraining metrics)
-    - finetune_metrics.csv        (Phase C Ganondorf fine-tuning metrics)
+Reads from state/:
+    - metrics.csv                 (v1 incremental GRU batches + CPU evals)
+    - full_train_v1_metrics.csv   (Phase A v1 cosine full-epoch run)
+    - full_train_v2_metrics.csv   (Phase B v2 stateful GRU run)
+    - pretrain_metrics.csv        (Phase C multi-character pretraining)
+    - finetune_metrics.csv        (Phase C Ganondorf fine-tuning)
     - *_benchmark.json            (Phase A / B / C / RL multi-match CPU benchmarks)
-    - rl_metrics.csv              (RL training curve: step/episode, reward/mean_return, win_rate,
+    - rl_metrics.csv              (RL run: step/episode, reward/mean_return, win_rate,
                                    stocks_taken, stocks_lost, damage_dealt, damage_taken,
                                    self_destructs, policy_loss, value_loss, entropy, kl_div)
 """
@@ -59,7 +59,7 @@ def _read_benchmarks(state_dir: Path) -> List[Dict[str, Any]]:
                 data = json.load(f)
         except Exception:
             continue
-        phase_label = p.stem.replace("_benchmark", "").replace("_", " ").upper()
+        phase_label = p.stem.replace("_benchmark", "").replace("_", " ").title()
         if isinstance(data, dict) and "summary" in data:
             entries.append({"phase": phase_label, "mode": "default", "summary": data["summary"], "matches": data.get("matches", [])})
         elif isinstance(data, dict):
@@ -77,20 +77,21 @@ def _read_benchmarks(state_dir: Path) -> List[Dict[str, Any]]:
 
 
 def collect_data(state_dir: Path) -> Dict[str, Any]:
+    # Restrained editorial palette: muted ink for older baselines, deep charcoal for v2, vermilion for latest active phase
     bc_runs = [
-        ("Phase A (v1 Cosine)", "#60a5fa", state_dir / "full_train_v1_metrics.csv"),
-        ("Phase B (v2 Stateful)", "#34d399", state_dir / "full_train_v2_metrics.csv"),
-        ("Phase C (Multi-Char Pretrain)", "#f59e0b", state_dir / "pretrain_metrics.csv"),
-        ("Phase C (Ganon Fine-Tune)", "#f472b6", state_dir / "finetune_metrics.csv"),
+        ("Phase A · v1 Cosine", "#9a9890", False, state_dir / "full_train_v1_metrics.csv"),
+        ("Phase B · v2 Stateful", "#1c1c1a", False, state_dir / "full_train_v2_metrics.csv"),
+        ("Phase C · Pretrain", "#b86b2a", True, state_dir / "pretrain_metrics.csv"),
+        ("Phase C · Ganon FT", "#c84628", False, state_dir / "finetune_metrics.csv"),
     ]
     full_runs = []
-    for label, color, path in bc_runs:
+    for label, color, dashed, path in bc_runs:
         rows = _read_csv(path)
         if rows:
-            full_runs.append({"label": label, "color": color, "file": path.name, "rows": rows})
+            full_runs.append({"label": label, "color": color, "dashed": dashed, "file": path.name, "rows": rows})
 
     return {
-        "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "incremental": _read_csv(state_dir / "metrics.csv"),
         "full_runs": full_runs,
         "benchmarks": _read_benchmarks(state_dir),
@@ -103,521 +104,562 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Melee AI Training Dashboard (BC &amp; RL)</title>
+<title>Ganondorf AI — Training Log</title>
 <style>
   :root {
-    --bg: #0b0f17;
-    --panel: #131a26;
-    --panel-border: #223047;
-    --text: #e5edf8;
-    --muted: #8fa3bf;
-    --accent: #38bdf8;
-    --good: #34d399;
-    --warn: #f59e0b;
-    --bad: #f87171;
+    --paper: #f8f7f4;
+    --ink: #161614;
+    --ink-2: #575650;
+    --ink-3: #8c8a82;
+    --rule: #dfddd6;
+    --grid: #eceae3;
+    --signal: #c84628;
+    --sage: #2b6b4f;
+    --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   }
   * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    line-height: 1.45;
-  }
-  header {
-    padding: 20px 28px;
-    border-bottom: 1px solid var(--panel-border);
+  html, body { margin: 0; padding: 0; background: var(--paper); color: var(--ink); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+  body { font-size: 14px; line-height: 1.5; }
+
+  .page { max-width: 1120px; margin: 0 auto; padding: 36px 28px 72px; }
+
+  /* Editorial header — no box, just clean alignment and a hairline rule */
+  .masthead {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
-    gap: 12px;
-    background: #0e1420;
+    gap: 12px 24px;
+    padding-bottom: 14px;
+    border-bottom: 1.5px solid var(--ink);
   }
-  header h1 { margin: 0; font-size: 20px; font-weight: 600; }
-  header .sub { color: var(--muted); font-size: 13px; }
-  .tabs { display: flex; gap: 8px; }
-  .tab-btn {
-    background: var(--panel);
-    color: var(--muted);
-    border: 1px solid var(--panel-border);
-    padding: 8px 16px;
-    border-radius: 8px;
-    cursor: pointer;
+  .masthead h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.015em; }
+  .masthead .meta { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); }
+
+  /* Underline navigation — zero pill buttons */
+  .nav {
+    display: flex;
+    gap: 24px;
+    border-bottom: 1px solid var(--rule);
+    margin-bottom: 26px;
+  }
+  .nav button {
+    background: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 11px 0 9px;
+    margin-bottom: -1px;
+    font-family: var(--sans);
     font-size: 13px;
     font-weight: 500;
+    color: var(--ink-3);
+    cursor: pointer;
+    transition: color 0.12s ease;
   }
-  .tab-btn.active { background: #1d2c44; color: var(--text); border-color: var(--accent); }
-  main { max-width: 1380px; margin: 0 auto; padding: 22px 24px 48px; }
-  .kpis {
+  .nav button:hover { color: var(--ink); }
+  .nav button.active { color: var(--ink); border-bottom-color: var(--signal); }
+
+  /* Inline tabular stat strip — no cards, just vertical hairlines */
+  .stat-strip {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 14px;
-    margin-bottom: 22px;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0;
+    padding: 10px 0 22px;
+    border-bottom: 1px solid var(--rule);
+    margin-bottom: 30px;
   }
-  .kpi {
-    background: var(--panel);
-    border: 1px solid var(--panel-border);
-    border-radius: 10px;
-    padding: 14px 16px;
+  @media (max-width: 820px) { .stat-strip { grid-template-columns: repeat(2, 1fr); gap: 16px 0; } }
+  .stat { padding: 0 18px; border-left: 1px solid var(--rule); }
+  .stat:first-child { padding-left: 0; border-left: none; }
+  .stat .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); }
+  .stat .v {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    margin: 3px 0 2px;
+    color: var(--ink);
   }
-  .kpi .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi .val { font-size: 24px; font-weight: 700; margin-top: 4px; }
-  .kpi .detail { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  .grid {
+  .stat .v.signal { color: var(--signal); }
+  .stat .s { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Sections and asymmetric two-column figure layout */
+  .view { display: none; }
+  .view.active { display: block; }
+  .row {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(560px, 1fr));
-    gap: 18px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 36px 40px;
+    margin-bottom: 38px;
   }
-  .card {
-    background: var(--panel);
-    border: 1px solid var(--panel-border);
-    border-radius: 10px;
-    padding: 16px 18px;
-  }
-  .card.wide { grid-column: 1 / -1; }
-  .card h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
-  .card .desc { margin: 0 0 12px; font-size: 12px; color: var(--muted); }
-  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
-  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
-  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
-  .chart-wrap { position: relative; width: 100%; }
+  @media (max-width: 860px) { .row { grid-template-columns: 1fr; } }
+  .row.single { grid-template-columns: 1fr; }
+
+  .figure { padding-top: 12px; border-top: 1px solid var(--rule); }
+  .figure h2 { margin: 0 0 2px; font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
+  .figure .caption { margin: 0 0 14px; font-size: 12px; color: var(--ink-3); }
+  .chart { width: 100%; position: relative; }
   svg { width: 100%; height: auto; display: block; overflow: visible; }
-  .tooltip {
+  .tick { font-family: var(--mono); font-size: 10.5px; fill: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .direct-label { font-family: var(--sans); font-size: 10.5px; font-weight: 500; }
+
+  /* Data-dense Tufte table */
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  thead th {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-3);
+    padding: 8px 10px 8px 0;
+    border-bottom: 1.5px solid var(--ink);
+    text-align: right;
+  }
+  tbody td {
+    padding: 8px 10px 8px 0;
+    border-bottom: 1px solid var(--rule);
+    text-align: right;
+    font-family: var(--mono);
+    color: var(--ink);
+  }
+  th:nth-child(1), td:nth-child(1), th:nth-child(2), td:nth-child(2) {
+    text-align: left;
+    font-family: var(--sans);
+  }
+  td:nth-child(2) { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+  tbody tr:hover td { background: rgba(22, 22, 20, 0.03); }
+  .num-good { color: var(--sage); font-weight: 600; }
+  .num-signal { color: var(--signal); font-weight: 600; }
+
+  .empty {
+    padding: 26px 0;
+    color: var(--ink-2);
+    font-size: 13px;
+    max-width: 680px;
+  }
+  .empty code {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink);
+    background: var(--grid);
+    padding: 2px 5px;
+    border-radius: 2px;
+  }
+
+  .tip {
     position: fixed;
     pointer-events: none;
-    background: rgba(11, 15, 23, 0.96);
-    border: 1px solid var(--accent);
-    color: var(--text);
-    padding: 8px 10px;
-    border-radius: 6px;
-    font-size: 12px;
-    white-space: nowrap;
-    z-index: 100;
+    background: var(--ink);
+    color: var(--paper);
+    padding: 6px 9px;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.45;
     display: none;
-    box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+    z-index: 50;
+    white-space: nowrap;
   }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-  th, td { padding: 8px 10px; border-bottom: 1px solid var(--panel-border); text-align: right; }
-  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; }
-  tr:hover td { background: rgba(56, 189, 248, 0.05); }
-  .section { display: none; }
-  .section.active { display: block; }
-  .empty {
-    padding: 28px;
-    text-align: center;
-    color: var(--muted);
-    background: rgba(255,255,255,0.02);
-    border: 1px dashed var(--panel-border);
-    border-radius: 8px;
-    font-size: 13px;
-  }
-  code { background: #0d131d; padding: 2px 6px; border-radius: 4px; color: var(--accent); font-size: 12px; }
 </style>
 </head>
 <body>
-<header>
-  <div>
-    <h1>SSBM Ganondorf AI — Training &amp; Benchmark Dashboard</h1>
-    <div class="sub">Generated <span id="gen-time"></span> &middot; Re-run <code>python visualize.py</code> anytime to refresh</div>
-  </div>
-  <div class="tabs">
-    <button class="tab-btn active" onclick="showTab('bc', this)">Behavioral Cloning</button>
-    <button class="tab-btn" onclick="showTab('bench', this)">CPU Benchmarks</button>
-    <button class="tab-btn" onclick="showTab('rl', this)">Reinforcement Learning</button>
-  </div>
-</header>
+<div class="page">
+  <header class="masthead">
+    <h1>SSBM Ganondorf &mdash; Behavioral Cloning &amp; RL Log</h1>
+    <div class="meta">Updated <span id="gen-time"></span> &middot; python visualize.py</div>
+  </header>
 
-<main>
-  <div class="kpis" id="kpi-row"></div>
+  <nav class="nav">
+    <button class="active" onclick="setView('bc', this)">Behavioral Cloning</button>
+    <button onclick="setView('bench', this)">CPU Benchmarks</button>
+    <button onclick="setView('rl', this)">Reinforcement Learning</button>
+  </nav>
 
-  <section id="tab-bc" class="section active">
-    <div class="grid">
-      <div class="card">
-        <h2>Full-Epoch Validation Loss (Phases A / B / C)</h2>
-        <p class="desc">Lower is better &middot; Locked 10% Ganondorf validation split</p>
-        <div class="legend" id="leg-val-loss"></div>
-        <div class="chart-wrap" id="chart-val-loss"></div>
+  <div class="stat-strip" id="stat-strip"></div>
+
+  <section id="view-bc" class="view active">
+    <div class="row">
+      <div class="figure">
+        <h2>Validation Loss by Epoch</h2>
+        <p class="caption">Total loss on the locked 10% Ganondorf split (lower is better)</p>
+        <div class="chart" id="c-val-loss"></div>
       </div>
-      <div class="card">
-        <h2>Button Macro F1 &amp; Non-Neutral Stick Accuracy</h2>
-        <p class="desc">Solid = Button Macro F1, Dashed = Non-Neutral Stick Acc</p>
-        <div class="legend" id="leg-acc-f1"></div>
-        <div class="chart-wrap" id="chart-acc-f1"></div>
+      <div class="figure">
+        <h2>Button Macro F1 by Epoch</h2>
+        <p class="caption">5-button macro F1 at threshold 0.50 (higher is better)</p>
+        <div class="chart" id="c-btn-f1"></div>
       </div>
-      <div class="card">
-        <h2>v1 Incremental Batches — Train vs. Val Loss</h2>
-        <p class="desc">48 incremental 50-replay batches (state/metrics.csv)</p>
-        <div class="legend" id="leg-inc-loss"></div>
-        <div class="chart-wrap" id="chart-inc-loss"></div>
+    </div>
+    <div class="row">
+      <div class="figure">
+        <h2>Non-Neutral Main Stick Accuracy</h2>
+        <p class="caption">v1 used 17 stick classes; Phases B &amp; C use 37 symmetric clusters</p>
+        <div class="chart" id="c-stick-nn"></div>
       </div>
-      <div class="card">
-        <h2>v1 Incremental Batches — Stick Acc &amp; Button F1</h2>
-        <p class="desc">Validation non-neutral stick accuracy and button macro F1</p>
-        <div class="legend" id="leg-inc-acc"></div>
-        <div class="chart-wrap" id="chart-inc-acc"></div>
+      <div class="figure">
+        <h2>v1 Incremental Batches (0&ndash;47)</h2>
+        <p class="caption">Solid = validation loss, dashed = training loss across 50-replay batches</p>
+        <div class="chart" id="c-inc-loss"></div>
       </div>
     </div>
   </section>
 
-  <section id="tab-bench" class="section">
-    <div class="grid">
-      <div class="card">
-        <h2>Avg Damage Dealt vs. Taken (5-Match Lv.3 Marth)</h2>
-        <p class="desc">Higher Damage Dealt and lower Damage Taken = stronger neutral</p>
-        <div class="legend" id="leg-bench-dmg"></div>
-        <div class="chart-wrap" id="chart-bench-dmg"></div>
+  <section id="view-bench" class="view">
+    <div class="row">
+      <div class="figure">
+        <h2>Average Damage Dealt vs. Taken</h2>
+        <p class="caption">5-match Lv.3 Marth evaluation across BF, FD, and Yoshi's Story (sage = dealt, gray = taken)</p>
+        <div class="chart" id="c-bench-dmg"></div>
       </div>
-      <div class="card">
-        <h2>Avg Stocks Taken, Self-Destructs &amp; Air-Dodges/min</h2>
-        <p class="desc">Tracks recovery stability and stray air-dodge reduction</p>
-        <div class="legend" id="leg-bench-sd"></div>
-        <div class="chart-wrap" id="chart-bench-sd"></div>
+      <div class="figure">
+        <h2>Self-Destructs &amp; Air-Dodges per Minute</h2>
+        <p class="caption">Vermilion = avg SDs per 4-stock match; gray = air-dodges/min</p>
+        <div class="chart" id="c-bench-sd"></div>
       </div>
-      <div class="card wide">
-        <h2>All Benchmark Runs</h2>
+    </div>
+    <div class="row single">
+      <div class="figure">
+        <h2>Benchmark Ledger</h2>
+        <p class="caption">All recorded multi-match evaluations in state/*_benchmark.json</p>
         <div id="bench-table"></div>
       </div>
     </div>
   </section>
 
-  <section id="tab-rl" class="section">
-    <div id="rl-content"></div>
+  <section id="view-rl" class="view">
+    <div id="rl-host"></div>
   </section>
-</main>
+</div>
 
-<div class="tooltip" id="tooltip"></div>
+<div class="tip" id="tip"></div>
 
 <script>
 const DATA = __DATA_JSON__;
-
 document.getElementById("gen-time").textContent = DATA.generated_at;
 
-function showTab(name, btn) {
-  document.querySelectorAll(".section").forEach(s => s.classList.remove("active"));
-  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-  document.getElementById("tab-" + name).classList.add("active");
+function setView(id, btn) {
+  document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+  document.querySelectorAll(".nav button").forEach(b => b.classList.remove("active"));
+  document.getElementById("view-" + id).classList.add("active");
   btn.classList.add("active");
 }
 
-const tooltip = document.getElementById("tooltip");
-function showTip(evt, html) {
-  tooltip.innerHTML = html;
-  tooltip.style.display = "block";
-  tooltip.style.left = Math.min(window.innerWidth - 260, evt.clientX + 14) + "px";
-  tooltip.style.top = Math.max(10, evt.clientY - 12) + "px";
+const tipEl = document.getElementById("tip");
+function showTip(e, text) {
+  tipEl.innerHTML = text;
+  tipEl.style.display = "block";
+  const x = Math.min(window.innerWidth - tipEl.offsetWidth - 12, e.clientX + 14);
+  const y = Math.max(8, e.clientY - 12);
+  tipEl.style.left = x + "px";
+  tipEl.style.top = y + "px";
 }
-function hideTip() { tooltip.style.display = "none"; }
+function hideTip() { tipEl.style.display = "none"; }
 
-function renderLegend(elId, items) {
+/* Tufte-style direct-labeled line chart with minimal horizontal hairlines and crosshair hover */
+function drawLineChart(elId, seriesList, opts = {}) {
   const el = document.getElementById(elId);
-  if (!el) return;
-  el.innerHTML = items.map(it =>
-    `<span class="legend-item"><span class="swatch" style="background:${it.color};${it.dashed ? 'border:1px dashed #fff;background:transparent;border-color:'+it.color : ''}"></span>${it.label}</span>`
-  ).join("");
-}
-
-function renderLineChart(containerId, seriesList, opts = {}) {
-  const el = document.getElementById(containerId);
-  const validSeries = seriesList.filter(s => s.points && s.points.length > 0);
-  if (!validSeries.length) {
-    el.innerHTML = `<div class="empty">No data logged yet.</div>`;
+  const series = seriesList.filter(s => s.pts && s.pts.length > 0);
+  if (!series.length) {
+    el.innerHTML = `<div class="empty">No data recorded yet.</div>`;
     return;
   }
-  const W = 600, H = 260, padL = 52, padR = 18, padT = 14, padB = 34;
-  const allX = validSeries.flatMap(s => s.points.map(p => p.x));
-  const allY = validSeries.flatMap(s => s.points.map(p => p.y));
-  let minX = Math.min(...allX), maxX = Math.max(...allX);
-  let minY = opts.minY !== undefined ? opts.minY : Math.min(...allY);
-  let maxY = opts.maxY !== undefined ? opts.maxY : Math.max(...allY);
+
+  const W = 520, H = 228;
+  const padL = 42, padR = 112, padT = 10, padB = 28;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+
+  const xs = series.flatMap(s => s.pts.map(p => p.x));
+  const ys = series.flatMap(s => s.pts.map(p => p.y));
+  let minX = Math.min(...xs), maxX = Math.max(...xs);
+  let minY = opts.minY !== undefined ? opts.minY : Math.min(...ys);
+  let maxY = opts.maxY !== undefined ? opts.maxY : Math.max(...ys);
   if (minX === maxX) { minX -= 1; maxX += 1; }
-  if (minY === maxY) { minY -= 0.1; maxY += 0.1; }
-  const yPad = (maxY - minY) * 0.08;
-  if (opts.minY === undefined) minY = Math.max(0, minY - yPad);
-  if (opts.maxY === undefined) maxY = maxY + yPad;
+  if (minY === maxY) { minY -= 0.05; maxY += 0.05; }
+  if (opts.minY === undefined) minY = Math.max(0, minY - (maxY - minY) * 0.08);
+  if (opts.maxY === undefined) maxY = maxY + (maxY - minY) * 0.08;
 
-  const sx = x => padL + ((x - minX) / (maxX - minX)) * (W - padL - padR);
-  const sy = y => H - padB - ((y - minY) / (maxY - minY)) * (H - padT - padB);
+  const sx = x => padL + ((x - minX) / (maxX - minX)) * plotW;
+  const sy = y => padT + plotH - ((y - minY) / (maxY - minY)) * plotH;
 
-  let grid = "";
-  for (let i = 0; i <= 4; i++) {
-    const gy = padT + (i / 4) * (H - padT - padB);
-    const val = maxY - (i / 4) * (maxY - minY);
-    grid += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#223047" stroke-dasharray="3,3" />`;
-    grid += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" fill="#8fa3bf" font-size="11">${val.toFixed(opts.yDecimals ?? 2)}</text>`;
-  }
-  for (let i = 0; i <= 4; i++) {
-    const gx = padL + (i / 4) * (W - padL - padR);
-    const xv = minX + (i / 4) * (maxX - minX);
-    grid += `<text x="${gx}" y="${H - 12}" text-anchor="middle" fill="#8fa3bf" font-size="11">${Math.round(xv)}</text>`;
-  }
-  if (opts.xLabel) {
-    grid += `<text x="${(padL + W - padR)/2}" y="${H - 1}" text-anchor="middle" fill="#64748b" font-size="10">${opts.xLabel}</text>`;
+  let svg = "";
+  const yTicks = 4;
+  for (let i = 0; i <= yTicks; i++) {
+    const t = i / yTicks;
+    const yv = minY + t * (maxY - minY);
+    const yp = sy(yv);
+    const stroke = i === 0 ? "#161614" : "#eceae3";
+    const sw = i === 0 ? 1 : 0.8;
+    svg += `<line x1="${padL}" y1="${yp.toFixed(1)}" x2="${W - padR}" y2="${yp.toFixed(1)}" stroke="${stroke}" stroke-width="${sw}" />`;
+    const fmt = opts.pct ? (yv * 100).toFixed(0) + "%" : yv.toFixed(opts.dec ?? 2);
+    svg += `<text x="${padL - 7}" y="${(yp + 3.5).toFixed(1)}" text-anchor="end" class="tick">${fmt}</text>`;
   }
 
-  let paths = "";
-  let dots = "";
-  validSeries.forEach((s, si) => {
-    const d = s.points.map((p, idx) => `${idx === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
-    const dash = s.dashed ? `stroke-dasharray="6,4"` : "";
-    paths += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.2" ${dash} />`;
-    const step = s.points.length > 60 ? Math.ceil(s.points.length / 40) : 1;
-    s.points.forEach((p, idx) => {
-      if (idx % step !== 0 && idx !== s.points.length - 1) return;
-      const tip = `<b>${s.label}</b><br>${opts.xName || "x"}: ${p.x}<br>value: ${p.y.toFixed(4)}${p.extra ? "<br>" + p.extra : ""}`;
-      dots += `<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="3.6" fill="${s.color}" stroke="#0b0f17" stroke-width="1"
-        onmousemove='showTip(event, ${JSON.stringify(tip)})' onmouseleave="hideTip()" style="cursor:pointer" />`;
+  const xTickVals = maxX - minX <= 8
+    ? Array.from({length: Math.round(maxX - minX) + 1}, (_, i) => Math.round(minX) + i)
+    : [0, 0.25, 0.5, 0.75, 1].map(t => Math.round(minX + t * (maxX - minX)));
+  xTickVals.forEach(xv => {
+    const xp = sx(xv);
+    svg += `<text x="${xp.toFixed(1)}" y="${H - 8}" text-anchor="middle" class="tick">${xv}</text>`;
+  });
+
+  // Lines + end-of-line direct labels (with simple vertical collision separation)
+  const labelSlots = [];
+  series.forEach(s => {
+    const d = s.pts.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
+    const dash = s.dashed ? `stroke-dasharray="4,3"` : "";
+    svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.8}" ${dash} />`;
+    const last = s.pts[s.pts.length - 1];
+    svg += `<circle cx="${sx(last.x).toFixed(1)}" cy="${sy(last.y).toFixed(1)}" r="2.6" fill="${s.color}" />`;
+    labelSlots.push({ y: sy(last.y), rawY: sy(last.y), last, s });
+  });
+
+  labelSlots.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < labelSlots.length; i++) {
+    if (labelSlots[i].y - labelSlots[i - 1].y < 13) {
+      labelSlots[i].y = labelSlots[i - 1].y + 13;
+    }
+  }
+  labelSlots.forEach(item => {
+    const valStr = opts.pct ? (item.last.y * 100).toFixed(1) + "%" : item.last.y.toFixed(opts.dec ?? 3);
+    svg += `<text x="${(W - padR + 7).toFixed(1)}" y="${(item.y + 3.5).toFixed(1)}" class="direct-label" fill="${item.s.color}">${item.s.short || item.s.label} ${valStr}</text>`;
+  });
+
+  // Invisible hover hit-targets per data point
+  series.forEach(s => {
+    const stride = s.pts.length > 55 ? Math.ceil(s.pts.length / 45) : 1;
+    s.pts.forEach((p, i) => {
+      if (i % stride !== 0 && i !== s.pts.length - 1) return;
+      const valStr = opts.pct ? (p.y * 100).toFixed(2) + "%" : p.y.toFixed(4);
+      const txt = `${s.label}<br>${opts.xName || "x"} ${p.x} &middot; ${valStr}${p.note ? "<br>" + p.note : ""}`;
+      svg += `<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="6" fill="transparent" style="cursor:crosshair"
+        onmousemove='showTip(event, ${JSON.stringify(txt)})' onmouseleave="hideTip()" />`;
     });
   });
 
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}${paths}${dots}</svg>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${svg}</svg>`;
 }
 
-function renderGroupedBars(containerId, categories, seriesList) {
-  const el = document.getElementById(containerId);
-  if (!categories.length) {
-    el.innerHTML = `<div class="empty">No benchmark data yet.</div>`;
+/* Horizontal paired bar chart — zero rotated labels, direct numeric end-labels */
+function drawHorizBars(elId, rows, pairSpecs) {
+  const el = document.getElementById(elId);
+  if (!rows.length) {
+    el.innerHTML = `<div class="empty">No benchmarks recorded yet.</div>`;
     return;
   }
-  const W = 600, H = 260, padL = 46, padR = 16, padT = 16, padB = 56;
-  const maxY = Math.max(1, ...seriesList.flatMap(s => s.values)) * 1.15;
-  const sy = y => H - padB - (y / maxY) * (H - padT - padB);
-  const groupW = (W - padL - padR) / categories.length;
-  const barW = Math.min(28, (groupW * 0.72) / seriesList.length);
+  const W = 520, rowH = 38, padL = 164, padR = 46, padT = 8, padB = 12;
+  const H = padT + padB + rows.length * rowH;
+  const maxVal = Math.max(1, ...rows.flatMap(r => pairSpecs.map(p => r[p.key] || 0))) * 1.08;
+  const sw = v => ((v || 0) / maxVal) * (W - padL - padR);
 
-  let grid = "";
-  for (let i = 0; i <= 4; i++) {
-    const gy = padT + (i / 4) * (H - padT - padB);
-    const val = maxY - (i / 4) * maxY;
-    grid += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#223047" stroke-dasharray="3,3" />`;
-    grid += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" fill="#8fa3bf" font-size="11">${val.toFixed(val >= 10 ? 0 : 1)}</text>`;
-  }
-
-  let bars = "";
-  categories.forEach((cat, ci) => {
-    const gx = padL + ci * groupW + groupW / 2;
-    const totalW = barW * seriesList.length + 3 * (seriesList.length - 1);
-    seriesList.forEach((s, si) => {
-      const v = s.values[ci] || 0;
-      const bx = gx - totalW / 2 + si * (barW + 3);
-      const by = sy(v);
-      const bh = Math.max(1, (H - padB) - by);
-      const tip = `<b>${cat}</b><br>${s.label}: ${v.toFixed(2)}`;
-      bars += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${s.color}"
-        onmousemove='showTip(event, ${JSON.stringify(tip)})' onmouseleave="hideTip()" style="cursor:pointer" />`;
+  let svg = `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#161614" stroke-width="1" />`;
+  rows.forEach((r, idx) => {
+    const y0 = padT + idx * rowH;
+    svg += `<text x="${padL - 10}" y="${(y0 + 18).toFixed(1)}" text-anchor="end" fill="#161614" font-size="11.5" font-weight="500">${r.name}</text>`;
+    pairSpecs.forEach((p, pi) => {
+      const v = r[p.key] || 0;
+      const bw = Math.max(1, sw(v));
+      const by = y0 + 5 + pi * 12;
+      const tip = `${r.name}<br>${p.label}: ${v.toFixed(p.dec ?? 1)}`;
+      svg += `<rect x="${padL}" y="${by}" width="${bw.toFixed(1)}" height="9" fill="${p.color}" style="cursor:pointer"
+        onmousemove='showTip(event, ${JSON.stringify(tip)})' onmouseleave="hideTip()" />`;
+      svg += `<text x="${(padL + bw + 5).toFixed(1)}" y="${by + 8}" class="tick" fill="${p.color}">${v.toFixed(p.dec ?? 1)}</text>`;
     });
-    const shortCat = cat.length > 18 ? cat.slice(0, 17) + "…" : cat;
-    bars += `<text x="${gx.toFixed(1)}" y="${H - 36}" text-anchor="middle" fill="#9fb2cc" font-size="10" transform="rotate(-14 ${gx.toFixed(1)} ${H - 36})">${shortCat}</text>`;
   });
 
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}${bars}</svg>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${svg}</svg>`;
 }
 
-// --- KPIs ---
-(function buildKPIs() {
-  let bestVal = null, bestValLabel = "";
-  let bestF1 = null, bestF1Label = "";
+// --- Stat strip ---
+(function buildStats() {
+  let bestLoss = null, bestLossMeta = "—";
+  let bestF1 = null, bestF1Meta = "—";
   DATA.full_runs.forEach(r => {
-    r.rows.forEach(row => {
-      if (row.val_loss_total != null && (bestVal === null || row.val_loss_total < bestVal)) {
-        bestVal = row.val_loss_total; bestValLabel = `${r.label} ep ${row.epoch}`;
+    r.rows.forEach(x => {
+      if (x.val_loss_total != null && (bestLoss === null || x.val_loss_total < bestLoss)) {
+        bestLoss = x.val_loss_total; bestLossMeta = `${r.label} · ep ${x.epoch}`;
       }
-      if (row.val_button_macro_f1 != null && (bestF1 === null || row.val_button_macro_f1 > bestF1)) {
-        bestF1 = row.val_button_macro_f1; bestF1Label = `${r.label} ep ${row.epoch}`;
+      if (x.val_button_macro_f1 != null && (bestF1 === null || x.val_button_macro_f1 > bestF1)) {
+        bestF1 = x.val_button_macro_f1; bestF1Meta = `${r.label} · ep ${x.epoch}`;
       }
     });
   });
 
-  let bestDmg = null, bestDmgLabel = "", bestStocks = null, bestStocksLabel = "";
+  let bestDmg = null, bestDmgMeta = "—", bestStocks = null, bestStocksMeta = "—";
   DATA.benchmarks.forEach(b => {
     const s = b.summary;
     if (s.damage_dealt != null && (bestDmg === null || s.damage_dealt > bestDmg)) {
-      bestDmg = s.damage_dealt; bestDmgLabel = `${b.phase} (${b.mode})`;
+      bestDmg = s.damage_dealt; bestDmgMeta = `${b.phase} · ${b.mode}`;
     }
     if (s.stocks_taken != null && (bestStocks === null || s.stocks_taken > bestStocks)) {
-      bestStocks = s.stocks_taken; bestStocksLabel = `${b.phase} (${b.mode})`;
+      bestStocks = s.stocks_taken; bestStocksMeta = `${b.phase} · ${b.mode}`;
     }
   });
 
   const rlLast = DATA.rl.length ? DATA.rl[DATA.rl.length - 1] : null;
-  const kpis = [
-    { label: "Best Val Loss", val: bestVal !== null ? bestVal.toFixed(4) : "—", detail: bestValLabel || "No full-train runs" },
-    { label: "Best Button Macro F1", val: bestF1 !== null ? (bestF1 * 100).toFixed(1) + "%" : "—", detail: bestF1Label || "No full-train runs" },
-    { label: "Best Avg Damage (CPU)", val: bestDmg !== null ? bestDmg.toFixed(1) : "—", detail: bestDmgLabel || "No benchmarks" },
-    { label: "Best Avg Stocks (CPU)", val: bestStocks !== null ? bestStocks.toFixed(2) : "—", detail: bestStocksLabel || "No benchmarks" },
-    { label: "RL Episodes / Steps", val: rlLast ? String(rlLast.step ?? rlLast.episode ?? DATA.rl.length) : "Ready", detail: rlLast ? `win_rate=${((rlLast.win_rate || 0)*100).toFixed(1)}%` : "Drop state/rl_metrics.csv to plot" },
+  const stats = [
+    { k: "Lowest Val Loss", v: bestLoss != null ? bestLoss.toFixed(4) : "—", s: bestLossMeta, cls: "signal" },
+    { k: "Peak Button F1", v: bestF1 != null ? (bestF1 * 100).toFixed(1) + "%" : "—", s: bestF1Meta },
+    { k: "Best CPU Damage", v: bestDmg != null ? bestDmg.toFixed(1) : "—", s: bestDmgMeta },
+    { k: "Best CPU Stocks", v: bestStocks != null ? bestStocks.toFixed(2) : "—", s: bestStocksMeta },
+    { k: "RL Stage", v: rlLast ? String(rlLast.step ?? rlLast.episode ?? DATA.rl.length) : "Idle", s: rlLast ? `win ${((rlLast.win_rate || 0)*100).toFixed(0)}%` : "Awaiting rl_metrics.csv" },
   ];
-  document.getElementById("kpi-row").innerHTML = kpis.map(k =>
-    `<div class="kpi"><div class="label">${k.label}</div><div class="val">${k.val}</div><div class="detail">${k.detail}</div></div>`
+  document.getElementById("stat-strip").innerHTML = stats.map(st =>
+    `<div class="stat"><div class="k">${st.k}</div><div class="v ${st.cls || ""}">${st.v}</div><div class="s">${st.s}</div></div>`
   ).join("");
 })();
 
-// --- BC Charts ---
+// --- Behavioral Cloning ---
 (function buildBC() {
-  const valLossSeries = DATA.full_runs.map(r => ({
-    label: r.label,
-    color: r.color,
-    points: r.rows.filter(x => x.val_loss_total != null).map(x => ({
-      x: x.epoch, y: x.val_loss_total, extra: `train_loss=${(x.train_loss_total ?? 0).toFixed(4)}, lr=${(x.lr ?? 0).toExponential(1)}`
-    })),
-  }));
-  renderLegend("leg-val-loss", valLossSeries);
-  renderLineChart("chart-val-loss", valLossSeries, { xName: "epoch", xLabel: "Epoch" });
+  const shortName = lbl => lbl.replace("Phase ", "P").replace(" · ", " ");
 
-  const accF1Series = [];
-  DATA.full_runs.forEach(r => {
-    accF1Series.push({
-      label: r.label + " (Btn F1)",
-      color: r.color,
-      dashed: false,
-      points: r.rows.filter(x => x.val_button_macro_f1 != null).map(x => ({ x: x.epoch, y: x.val_button_macro_f1 })),
-    });
-    accF1Series.push({
-      label: r.label + " (Stick NN)",
-      color: r.color,
-      dashed: true,
-      points: r.rows.filter(x => x.val_main_acc_non_neutral != null).map(x => ({ x: x.epoch, y: x.val_main_acc_non_neutral })),
-    });
-  });
-  renderLegend("leg-acc-f1", DATA.full_runs.map(r => ({ label: r.label, color: r.color })));
-  renderLineChart("chart-acc-f1", accF1Series, { xName: "epoch", xLabel: "Epoch", minY: 0.4, maxY: 1.0 });
+  drawLineChart("c-val-loss", DATA.full_runs.map(r => ({
+    label: r.label, short: shortName(r.label), color: r.color, dashed: r.dashed,
+    pts: r.rows.filter(x => x.val_loss_total != null).map(x => ({
+      x: x.epoch, y: x.val_loss_total, note: `train ${(x.train_loss_total ?? 0).toFixed(4)} · lr ${(x.lr ?? 0).toExponential(1)}`
+    })),
+  })), { xName: "epoch", dec: 3 });
+
+  drawLineChart("c-btn-f1", DATA.full_runs.map(r => ({
+    label: r.label, short: shortName(r.label), color: r.color, dashed: r.dashed,
+    pts: r.rows.filter(x => x.val_button_macro_f1 != null).map(x => ({ x: x.epoch, y: x.val_button_macro_f1 })),
+  })), { xName: "epoch", pct: true, minY: 0.45, maxY: 0.95 });
+
+  drawLineChart("c-stick-nn", DATA.full_runs.map(r => ({
+    label: r.label, short: shortName(r.label), color: r.color, dashed: r.dashed,
+    pts: r.rows.filter(x => x.val_main_acc_non_neutral != null).map(x => ({ x: x.epoch, y: x.val_main_acc_non_neutral })),
+  })), { xName: "epoch", pct: true, minY: 0.50, maxY: 0.90 });
 
   const inc = DATA.incremental;
-  const incLoss = [
-    { label: "Train Loss", color: "#38bdf8", points: inc.filter(r => r.train_loss_total != null).map(r => ({ x: r.batch_id, y: r.train_loss_total })) },
-    { label: "Val Loss", color: "#34d399", points: inc.filter(r => r.val_loss_total != null).map(r => ({ x: r.batch_id, y: r.val_loss_total })) },
-  ];
-  renderLegend("leg-inc-loss", incLoss);
-  renderLineChart("chart-inc-loss", incLoss, { xName: "batch", xLabel: "Batch ID (50 replays/batch)" });
-
-  const incAcc = [
-    { label: "Val Stick Acc (Non-Neutral)", color: "#a78bfa", points: inc.filter(r => r.val_main_acc_non_neutral != null).map(r => ({ x: r.batch_id, y: r.val_main_acc_non_neutral })) },
-    { label: "Val Button Macro F1", color: "#f59e0b", points: inc.filter(r => r.val_button_macro_f1 != null).map(r => ({ x: r.batch_id, y: r.val_button_macro_f1 })) },
-  ];
-  renderLegend("leg-inc-acc", incAcc);
-  renderLineChart("chart-inc-acc", incAcc, { xName: "batch", xLabel: "Batch ID", minY: 0, maxY: 1.0 });
+  drawLineChart("c-inc-loss", [
+    { label: "Val Loss", short: "Val", color: "#161614", pts: inc.filter(r => r.val_loss_total != null).map(r => ({ x: r.batch_id, y: r.val_loss_total })) },
+    { label: "Train Loss", short: "Train", color: "#9a9890", dashed: true, pts: inc.filter(r => r.train_loss_total != null).map(r => ({ x: r.batch_id, y: r.train_loss_total })) },
+  ], { xName: "batch", dec: 2 });
 })();
 
 // --- Benchmarks ---
 (function buildBench() {
-  const b = DATA.benchmarks;
-  const cats = b.map(x => `${x.phase}: ${x.mode}`);
-  const dmgSeries = [
-    { label: "Damage Dealt", color: "#34d399", values: b.map(x => x.summary.damage_dealt || 0) },
-    { label: "Damage Taken", color: "#f87171", values: b.map(x => x.summary.damage_taken || 0) },
-  ];
-  renderLegend("leg-bench-dmg", dmgSeries);
-  renderGroupedBars("chart-bench-dmg", cats, dmgSeries);
+  const rows = DATA.benchmarks.map(b => ({
+    name: `${b.phase.replace("Phase ", "P")} · ${b.mode.replace("v2_", "").replace("carried_hidden", "carried").replace("sliding_window_64", "win64")}`,
+    dmg_d: b.summary.damage_dealt || 0,
+    dmg_t: b.summary.damage_taken || 0,
+    sd: b.summary.self_destructs || 0,
+    ad: b.summary.air_dodges_per_min || 0,
+  }));
 
-  const sdSeries = [
-    { label: "Stocks Taken", color: "#38bdf8", values: b.map(x => x.summary.stocks_taken || 0) },
-    { label: "Self-Destructs", color: "#f59e0b", values: b.map(x => x.summary.self_destructs || 0) },
-    { label: "Air-Dodges/min", color: "#a78bfa", values: b.map(x => x.summary.air_dodges_per_min || 0) },
-  ];
-  renderLegend("leg-bench-sd", sdSeries);
-  renderGroupedBars("chart-bench-sd", cats, sdSeries);
+  drawHorizBars("c-bench-dmg", rows, [
+    { key: "dmg_d", label: "Damage Dealt", color: "#2b6b4f", dec: 1 },
+    { key: "dmg_t", label: "Damage Taken", color: "#b8b5ac", dec: 1 },
+  ]);
+
+  drawHorizBars("c-bench-sd", rows, [
+    { key: "sd", label: "Self-Destructs", color: "#c84628", dec: 2 },
+    { key: "ad", label: "Air-Dodges/min", color: "#8c8a82", dec: 2 },
+  ]);
 
   const tbl = document.getElementById("bench-table");
-  if (!b.length) {
-    tbl.innerHTML = `<div class="empty">No benchmark files found under state/*_benchmark.json.</div>`;
+  if (!DATA.benchmarks.length) {
+    tbl.innerHTML = `<div class="empty">No benchmark files found in state/.</div>`;
     return;
   }
+  const bestD = Math.max(...DATA.benchmarks.map(b => b.summary.damage_dealt || 0));
   tbl.innerHTML = `<table>
     <thead><tr>
-      <th>Phase</th><th>Mode</th><th>Matches</th><th>Stocks (T-L)</th><th>Win Rate</th>
-      <th>Dmg Dealt</th><th>Dmg Taken</th><th>SDs</th><th>AD/min</th><th>Avg Frames</th><th>Speed</th>
+      <th>Phase</th><th>Mode</th><th>N</th><th>Stocks</th><th>Win</th>
+      <th>Dmg Dealt</th><th>Dmg Taken</th><th>Ratio</th><th>SDs</th><th>AD/min</th><th>Speed</th>
     </tr></thead>
-    <tbody>${b.map(x => {
-      const s = x.summary;
+    <tbody>${DATA.benchmarks.map(b => {
+      const s = b.summary;
+      const ratio = s.damage_taken > 0 ? (s.damage_dealt / s.damage_taken).toFixed(2) + "x" : "—";
+      const isBest = s.damage_dealt === bestD && bestD > 0;
       return `<tr>
-        <td>${x.phase}</td><td><code>${x.mode}</code></td><td>${s.num_matches ?? "—"}</td>
-        <td>${(s.stocks_taken ?? 0).toFixed(2)} - ${(s.stocks_lost ?? 0).toFixed(2)}</td>
-        <td>${((s.win_rate ?? 0) * 100).toFixed(1)}%</td>
-        <td style="color:var(--good);font-weight:600">${(s.damage_dealt ?? 0).toFixed(1)}</td>
+        <td>${b.phase}</td>
+        <td>${b.mode}</td>
+        <td>${s.num_matches ?? "—"}</td>
+        <td>${(s.stocks_taken ?? 0).toFixed(2)}–${(s.stocks_lost ?? 0).toFixed(2)}</td>
+        <td>${((s.win_rate ?? 0) * 100).toFixed(0)}%</td>
+        <td class="${isBest ? "num-good" : ""}">${(s.damage_dealt ?? 0).toFixed(1)}</td>
         <td>${(s.damage_taken ?? 0).toFixed(1)}</td>
-        <td>${(s.self_destructs ?? 0).toFixed(2)}</td>
+        <td>${ratio}</td>
+        <td class="${(s.self_destructs ?? 0) >= 2.5 ? "num-signal" : ""}">${(s.self_destructs ?? 0).toFixed(2)}</td>
         <td>${(s.air_dodges_per_min ?? 0).toFixed(2)}</td>
-        <td>${Math.round(s.avg_match_frames ?? 0)}</td>
         <td>${(s.avg_speed_x ?? 0).toFixed(1)}x</td>
       </tr>`;
     }).join("")}</tbody>
   </table>`;
 })();
 
-// --- RL Tab ---
+// --- RL ---
 (function buildRL() {
   const rl = DATA.rl;
-  const host = document.getElementById("rl-content");
+  const host = document.getElementById("rl-host");
   if (!rl.length) {
-    host.innerHTML = `<div class="card"><div class="empty">
-      <h2 style="margin-top:0;color:var(--text)">Reinforcement Learning Dashboard Ready</h2>
-      <p>No <code>state/rl_metrics.csv</code> found yet. Once RL training starts writing rows with columns such as:</p>
-      <p><code>step,episode,reward,win_rate,stocks_taken,stocks_lost,damage_dealt,damage_taken,self_destructs,policy_loss,value_loss,entropy,kl_div</code></p>
-      <p>re-run <code>python visualize.py</code> and this tab will automatically render reward, win rate, combat/SD, and PPO diagnostic curves.</p>
-    </div></div>`;
+    host.innerHTML = `<div class="figure">
+      <h2>Reinforcement Learning Telemetry</h2>
+      <div class="empty">
+        No <code>state/rl_metrics.csv</code> exists yet. Once PPO/RL training logs rows with columns
+        <code>step,episode,reward,win_rate,stocks_taken,stocks_lost,damage_dealt,damage_taken,self_destructs,policy_loss,value_loss,entropy,kl_div</code>,
+        re-run <code>python visualize.py</code> to render return, win-rate, combat/SD, and PPO stability curves here.
+      </div>
+    </div>`;
     return;
   }
-  host.innerHTML = `<div class="grid">
-    <div class="card">
-      <h2>RL Mean Return &amp; Win Rate</h2>
-      <div class="legend" id="leg-rl-ret"></div>
-      <div class="chart-wrap" id="chart-rl-ret"></div>
+
+  host.innerHTML = `
+    <div class="row">
+      <div class="figure">
+        <h2>Mean Return &amp; Win Rate</h2>
+        <p class="caption">Primary RL progress signal over training updates</p>
+        <div class="chart" id="c-rl-ret"></div>
+      </div>
+      <div class="figure">
+        <h2>Stocks Taken, Lost &amp; Self-Destructs</h2>
+        <p class="caption">Tracks offstage recovery improvement and stock conversion</p>
+        <div class="chart" id="c-rl-stocks"></div>
+      </div>
     </div>
-    <div class="card">
-      <h2>RL Stocks Taken, Stocks Lost &amp; Self-Destructs</h2>
-      <div class="legend" id="leg-rl-stocks"></div>
-      <div class="chart-wrap" id="chart-rl-stocks"></div>
-    </div>
-    <div class="card">
-      <h2>RL Damage Dealt vs. Damage Taken</h2>
-      <div class="legend" id="leg-rl-dmg"></div>
-      <div class="chart-wrap" id="chart-rl-dmg"></div>
-    </div>
-    <div class="card">
-      <h2>PPO Diagnostics (Policy Loss, Value Loss, Entropy, KL)</h2>
-      <div class="legend" id="leg-rl-ppo"></div>
-      <div class="chart-wrap" id="chart-rl-ppo"></div>
-    </div>
-  </div>`;
+    <div class="row">
+      <div class="figure">
+        <h2>Damage Dealt vs. Damage Taken</h2>
+        <p class="caption">Neutral exchange efficiency per match</p>
+        <div class="chart" id="c-rl-dmg"></div>
+      </div>
+      <div class="figure">
+        <h2>PPO Diagnostics</h2>
+        <p class="caption">Policy loss, value loss, entropy, and KL divergence</p>
+        <div class="chart" id="c-rl-ppo"></div>
+      </div>
+    </div>`;
 
   const xKey = rl[0].step != null ? "step" : (rl[0].episode != null ? "episode" : "update");
-  const getSeries = (key, label, color, dashed = false) => ({
-    label, color, dashed,
-    points: rl.filter(r => r[key] != null).map((r, i) => ({ x: r[xKey] ?? i, y: r[key] })),
+  const mk = (k, label, short, color, dashed = false) => ({
+    label, short, color, dashed,
+    pts: rl.filter(r => r[k] != null).map((r, i) => ({ x: r[xKey] ?? i, y: r[k] })),
   });
 
-  const retSeries = [
-    getSeries("reward", "Mean Reward", "#34d399"),
-    getSeries("mean_return", "Mean Return", "#34d399"),
-    getSeries("win_rate", "Win Rate", "#38bdf8", true),
-  ].filter(s => s.points.length);
-  renderLegend("leg-rl-ret", retSeries);
-  renderLineChart("chart-rl-ret", retSeries, { xName: xKey, xLabel: xKey });
+  drawLineChart("c-rl-ret", [
+    mk("reward", "Mean Reward", "Reward", "#c84628"),
+    mk("mean_return", "Mean Return", "Return", "#c84628"),
+    mk("win_rate", "Win Rate", "Win%", "#2b6b4f", true),
+  ], { xName: xKey, dec: 2 });
 
-  const stSeries = [
-    getSeries("stocks_taken", "Stocks Taken", "#34d399"),
-    getSeries("stocks_lost", "Stocks Lost", "#f87171"),
-    getSeries("self_destructs", "Self-Destructs", "#f59e0b", true),
-  ].filter(s => s.points.length);
-  renderLegend("leg-rl-stocks", stSeries);
-  renderLineChart("chart-rl-stocks", stSeries, { xName: xKey, xLabel: xKey, minY: 0, maxY: 4.2 });
+  drawLineChart("c-rl-stocks", [
+    mk("stocks_taken", "Stocks Taken", "Taken", "#2b6b4f"),
+    mk("stocks_lost", "Stocks Lost", "Lost", "#9a9890"),
+    mk("self_destructs", "Self-Destructs", "SDs", "#c84628", true),
+  ], { xName: xKey, minY: 0, maxY: 4.2, dec: 2 });
 
-  const dmgSeries = [
-    getSeries("damage_dealt", "Damage Dealt", "#34d399"),
-    getSeries("damage_taken", "Damage Taken", "#f87171"),
-  ].filter(s => s.points.length);
-  renderLegend("leg-rl-dmg", dmgSeries);
-  renderLineChart("chart-rl-dmg", dmgSeries, { xName: xKey, xLabel: xKey, minY: 0 });
+  drawLineChart("c-rl-dmg", [
+    mk("damage_dealt", "Damage Dealt", "Dealt", "#2b6b4f"),
+    mk("damage_taken", "Damage Taken", "Taken", "#9a9890", true),
+  ], { xName: xKey, minY: 0, dec: 1 });
 
-  const ppoSeries = [
-    getSeries("policy_loss", "Policy Loss", "#38bdf8"),
-    getSeries("value_loss", "Value Loss", "#a78bfa"),
-    getSeries("entropy", "Entropy", "#34d399", true),
-    getSeries("kl_div", "KL Div", "#f59e0b", true),
-  ].filter(s => s.points.length);
-  renderLegend("leg-rl-ppo", ppoSeries);
-  renderLineChart("chart-rl-ppo", ppoSeries, { xName: xKey, xLabel: xKey });
+  drawLineChart("c-rl-ppo", [
+    mk("policy_loss", "Policy Loss", "Policy", "#161614"),
+    mk("value_loss", "Value Loss", "Value", "#9a9890"),
+    mk("entropy", "Entropy", "Ent", "#2b6b4f", true),
+    mk("kl_div", "KL Div", "KL", "#c84628", true),
+  ], { xName: xKey, dec: 3 });
 })();
 </script>
 </body>
@@ -633,7 +675,7 @@ def build_dashboard(state_dir: Path, out_path: Path) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build interactive HTML dashboard for Melee BC & RL metrics.")
+    parser = argparse.ArgumentParser(description="Build Tufte-inspired HTML report for Melee BC & RL metrics.")
     parser.add_argument("--state-dir", type=Path, default=Path(__file__).resolve().parent / "state")
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "dashboard.html")
     parser.add_argument("--open", action="store_true", help="Open generated dashboard in default web browser.")
