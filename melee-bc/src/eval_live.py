@@ -32,7 +32,7 @@ from src.constants import (
     STAGE_INFO,
     build_stage_maps,
 )
-from src.encoding import decode_controller, encode_libmelee_frame, get_player_xy
+from src.encoding import decode_controller, encode_libmelee_frame, get_player_char_id, get_player_xy
 from src.model import build_model
 
 AIRDODGE_ACTION_ID = 236
@@ -124,6 +124,7 @@ class LiveBCAgent:
         self.is_gru = str(mcfg.get("trunk", "mlp")).lower() == "gru"
         self.cont_dim = int(mcfg.get("cont_dim", CONT_DIM_V1))
         self.use_opp_char = int(mcfg.get("opp_char_vocab", 0)) > 0
+        self.use_self_char = int(mcfg.get("self_char_vocab", 0)) > 0
         self.use_prev_action = bool(mcfg.get("use_prev_action", False))
         self.num_main_classes = int(mcfg.get("num_main_classes", len(MAIN_STICK_CENTROIDS_V1)))
         self.prev_main_mask_id = self.num_main_classes
@@ -212,6 +213,7 @@ class LiveBCAgent:
             "self_action": int(self_act_f),
             "opp_action": int(opp_act_f),
             "stage_idx": int(stage_f),
+            "self_char": int(get_player_char_id(me)) if self.use_self_char else OPP_CHAR_UNKNOWN,
             "opp_char": int(opp_char_f),
             "prev_main": in_prev_main,
             "prev_cstick": in_prev_cstick,
@@ -223,6 +225,11 @@ class LiveBCAgent:
             self_act_t = torch.tensor([[frame_entry["self_action"]]], dtype=torch.long, device=self.device)
             opp_act_t = torch.tensor([[frame_entry["opp_action"]]], dtype=torch.long, device=self.device)
             stage_t = torch.tensor([[frame_entry["stage_idx"]]], dtype=torch.long, device=self.device)
+            self_char_t = (
+                torch.tensor([[frame_entry["self_char"]]], dtype=torch.long, device=self.device)
+                if self.use_self_char
+                else None
+            )
             opp_char_t = (
                 torch.tensor([[frame_entry["opp_char"]]], dtype=torch.long, device=self.device)
                 if self.use_opp_char
@@ -249,6 +256,7 @@ class LiveBCAgent:
                 opp_act_t,
                 stage_t,
                 opp_char=opp_char_t,
+                self_char=self_char_t,
                 prev_main=prev_main_t,
                 prev_cstick=prev_cstick_t,
                 prev_buttons=prev_btn_t,
@@ -267,6 +275,11 @@ class LiveBCAgent:
             self_act_t = torch.tensor([[f["self_action"] for f in frames_list]], dtype=torch.long, device=self.device)
             opp_act_t = torch.tensor([[f["opp_action"] for f in frames_list]], dtype=torch.long, device=self.device)
             stage_t = torch.tensor([[f["stage_idx"] for f in frames_list]], dtype=torch.long, device=self.device)
+            self_char_t = (
+                torch.tensor([[f["self_char"] for f in frames_list]], dtype=torch.long, device=self.device)
+                if self.use_self_char
+                else None
+            )
             opp_char_t = (
                 torch.tensor([[f["opp_char"] for f in frames_list]], dtype=torch.long, device=self.device)
                 if self.use_opp_char
@@ -293,6 +306,7 @@ class LiveBCAgent:
                 opp_act_t,
                 stage_t,
                 opp_char=opp_char_t,
+                self_char=self_char_t,
                 prev_main=prev_main_t,
                 prev_cstick=prev_cstick_t,
                 prev_buttons=prev_btn_t,
@@ -472,7 +486,7 @@ def run_dry_run(
     assert len(ctrl.main_history) == 30 and len(ctrl.c_history) == 30
     print(
         f"Dry-run PASSED (30 frames, cont_dim={agent.cont_dim}, main_classes={agent.num_main_classes}, "
-        f"prev_action={agent.use_prev_action}, ar_head={agent.model.head.autoregressive}, "
+        f"self_char={agent.use_self_char}, prev_action={agent.use_prev_action}, ar_head={agent.model.head.autoregressive}, "
         f"gru_window_mode={agent.gru_window_mode}): "
         f"sample_main={ctrl.main_history[0]}, last_main={ctrl.main_history[-1]}, "
         f"last_c={ctrl.c_history[-1]}, last_buttons={ctrl.buttons_history[-1]}"

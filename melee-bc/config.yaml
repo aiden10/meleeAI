@@ -32,6 +32,8 @@ model:
   opp_action_emb_dim: 16
   opp_char_vocab: 28
   opp_char_emb_dim: 8
+  self_char_vocab: 28
+  self_char_emb_dim: 8
   stage_vocab: 5
   stage_emb_dim: 4
   use_prev_action: true
@@ -40,6 +42,16 @@ model:
   prev_action_span_max: 16
   autoregressive_head: true
   stateful_bptt: true
+
+pretrain:
+  per_char_cap: 200
+  chunk_size: 50
+  epochs: 3
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  finetune_epochs: 4
+  finetune_lr: 1.0e-4
+  finetune_min_lr: 1.0e-5
 
 train:
   batch_size: 512

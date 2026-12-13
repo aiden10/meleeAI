@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import math
 import os
+import random
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -16,7 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from src.constants import BUTTON_NAMES, load_stick_clusters
+from src.constants import BUTTON_NAMES, CHARACTER_INFO, load_stick_clusters
 from src.dataset import MeleeSequenceStore, StatefulSequenceLoader, create_dataloader, iter_sequence_batches
 from src.manifest import load_config, resolve_project_paths
 from src.model import GRUTrunk, MeleeBCModel, build_model
@@ -130,6 +132,7 @@ def _forward_model(
         w["opp_action"],
         w["stage_idx"],
         opp_char=w.get("opp_char"),
+        self_char=w.get("self_char"),
         prev_main=w.get("prev_main"),
         prev_cstick=w.get("prev_cstick"),
         prev_buttons=w.get("prev_buttons"),
@@ -639,15 +642,22 @@ def run_full_train(
     min_lr: Optional[float] = None,
     warmup_frac: Optional[float] = None,
     metrics_csv_path: Optional[Path] = None,
+    train_shards_dir: Optional[Path] = None,
+    best_out_path: Optional[Path] = None,
+    latest_out_path: Optional[Path] = None,
+    reset_best_val: bool = False,
+    max_shards_in_ram: int = 35,
 ) -> Dict[str, float]:
     """Train across ALL accumulated train shards for full epochs with linear warmup + cosine LR decay."""
     paths = resolve_project_paths(config, project_root)
-    train_shard_paths = sorted(paths["train_shards_dir"].glob("batch_*.pt"))
+    tr_dir = train_shards_dir if train_shards_dir is not None else paths["train_shards_dir"]
+    train_shard_paths = sorted(tr_dir.glob("*.pt"))
     val_shard_paths = sorted(paths["val_shards_dir"].glob("val_*.pt"))
     if not train_shard_paths or not val_shard_paths:
-        raise RuntimeError("Full train requires both train and val shards to be present.")
+        raise RuntimeError(f"Full train requires both train ({tr_dir}) and val shards to be present.")
 
     _, mirror_map = _attach_stick_clusters_to_config(config, project_root)
+    default_self_char = int(CHARACTER_INFO[config["target_character"].upper()]["internal_id"])  # type: ignore[arg-type]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_model(config).to(device)
@@ -656,7 +666,7 @@ def run_full_train(
     if resume_path is not None and resume_path.exists():
         ckpt = load_checkpoint(resume_path, model, optimizer=None, map_location=device)
         prev_val = ckpt.get("val_metrics", {}).get("val_loss_total")
-        if prev_val is not None:
+        if prev_val is not None and not reset_best_val:
             best_val_loss = float(prev_val)
         print(f"Loaded weights from {resume_path} (starting best_val_loss={best_val_loss:.4f})")
 
@@ -673,21 +683,45 @@ def run_full_train(
     loss_weights = tcfg["loss_weights"]
     grad_clip = float(tcfg["grad_clip_norm"])
 
-    train_store = MeleeSequenceStore(train_shard_paths, seq_len=seq_len)
-    val_store = MeleeSequenceStore(val_shard_paths, seq_len=seq_len)
+    val_store = MeleeSequenceStore(val_shard_paths, seq_len=seq_len, default_self_char=default_self_char)
 
-    if stateful_bptt:
-        probe_loader = StatefulSequenceLoader(
-            train_store,
-            batch_size=bsz,
-            seq_len=seq_len,
-            burn_in_frames=burn_in_frames,
-            shuffle_replays=True,
-            mirror_prob=mirror_prob,
-            main_mirror_map=mirror_map,
-        )
-        steps_per_epoch = probe_loader.estimate_steps()
-        val_stateful_loader = StatefulSequenceLoader(
+    # Stream shard groups if dataset exceeds max_shards_in_ram to avoid peak RAM spikes on 16GB hosts
+    stream_groups = stateful_bptt and (len(train_shard_paths) > int(max_shards_in_ram))
+    train_store: Optional[MeleeSequenceStore] = None
+    total_train_frames = 0
+    total_train_trajs = 0
+    if stream_groups:
+        total_chunks_est = 0
+        for sp in train_shard_paths:
+            sh = torch.load(sp, map_location="cpu", weights_only=True)
+            total_train_frames += int(sh["cont"].shape[0])
+            st = sh["replay_starts"].tolist()
+            total_train_trajs += max(0, len(st) - 1)
+            for i in range(len(st) - 1):
+                total_chunks_est += (st[i + 1] - st[i] + seq_len - 1) // seq_len
+            del sh
+        gc.collect()
+        steps_per_epoch = max(1, (total_chunks_est + bsz - 1) // bsz)
+    else:
+        train_store = MeleeSequenceStore(train_shard_paths, seq_len=seq_len, default_self_char=default_self_char)
+        total_train_frames = train_store.total_frames
+        total_train_trajs = len(train_store.replay_ranges)
+        if stateful_bptt:
+            probe_loader = StatefulSequenceLoader(
+                train_store,
+                batch_size=bsz,
+                seq_len=seq_len,
+                burn_in_frames=burn_in_frames,
+                shuffle_replays=True,
+                mirror_prob=mirror_prob,
+                main_mirror_map=mirror_map,
+            )
+            steps_per_epoch = probe_loader.estimate_steps()
+        else:
+            steps_per_epoch = math.ceil(int(train_store.non_overlapping_starts.shape[0]) / bsz)
+
+    val_stateful_loader = (
+        StatefulSequenceLoader(
             val_store,
             batch_size=bsz,
             seq_len=seq_len,
@@ -696,9 +730,9 @@ def run_full_train(
             mirror_prob=0.0,
             main_mirror_map=mirror_map,
         )
-    else:
-        steps_per_epoch = math.ceil(int(train_store.non_overlapping_starts.shape[0]) / bsz)
-        val_stateful_loader = None
+        if stateful_bptt
+        else None
+    )
 
     total_steps = steps_per_epoch * int(epochs)
     optimizer = torch.optim.AdamW(
@@ -720,12 +754,12 @@ def run_full_train(
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     write_header = not csv_path.exists()
 
-    best_ckpt = paths["checkpoints_dir"] / "best.pt"
-    latest_ckpt = paths["checkpoints_dir"] / "latest.pt"
+    best_ckpt = best_out_path if best_out_path is not None else (paths["checkpoints_dir"] / "best.pt")
+    latest_ckpt = latest_out_path if latest_out_path is not None else (paths["checkpoints_dir"] / "latest.pt")
 
     print(
-        f"Full-train starting (stateful_bptt={stateful_bptt}, mirror_prob={mirror_prob}): "
-        f"shards={len(train_shard_paths)} ({train_store.total_frames:,} frames, {len(train_store.replay_ranges)} trajs), "
+        f"Full-train starting (stateful_bptt={stateful_bptt}, stream_groups={stream_groups}, mirror_prob={mirror_prob}): "
+        f"shards={len(train_shard_paths)} ({total_train_frames:,} frames, {total_train_trajs} trajs), "
         f"val={val_store.total_frames:,} frames, epochs={epochs}, bsz={bsz}, seq_len={seq_len}, "
         f"steps/epoch~{steps_per_epoch}, lr={base_lr:.1e}->{target_min_lr:.1e}"
     )
@@ -733,7 +767,63 @@ def run_full_train(
     last_val: Dict[str, float] = {}
     for epoch in range(1, int(epochs) + 1):
         ep_t0 = time.monotonic()
-        if stateful_bptt:
+        if stateful_bptt and stream_groups:
+            rng_ep = random.Random(int(config.get("seed", 42)) + epoch * 101)
+            shuffled_shards = list(train_shard_paths)
+            rng_ep.shuffle(shuffled_shards)
+            g_size = int(max_shards_in_ram)
+            n_groups = (len(shuffled_shards) + g_size - 1) // g_size
+            acc_frames = 0
+            acc_total = 0.0
+            acc_main = 0.0
+            acc_cstick = 0.0
+            acc_btn = 0.0
+            for g_idx, gs in enumerate(range(0, len(shuffled_shards), g_size)):
+                g_paths = shuffled_shards[gs : gs + g_size]
+                g_store = MeleeSequenceStore(g_paths, seq_len=seq_len, default_self_char=default_self_char)
+                g_loader = StatefulSequenceLoader(
+                    g_store,
+                    batch_size=bsz,
+                    seq_len=seq_len,
+                    burn_in_frames=burn_in_frames,
+                    shuffle_replays=True,
+                    mirror_prob=mirror_prob,
+                    main_mirror_map=mirror_map,
+                    seed=int(config.get("seed", 42)) + epoch * 1000 + g_idx,
+                )
+                g_tr = train_stateful_epoch(
+                    model=model,
+                    optimizer=optimizer,
+                    loader=g_loader,
+                    device=device,
+                    config=config,
+                    scaler=scaler,
+                    scheduler=scheduler,
+                    log_every=250,
+                )
+                w_f = g_store.total_frames
+                acc_frames += w_f
+                acc_total += g_tr["train_loss_total"] * w_f
+                acc_main += g_tr["train_loss_main"] * w_f
+                acc_cstick += g_tr["train_loss_cstick"] * w_f
+                acc_btn += g_tr["train_loss_buttons"] * w_f
+                print(
+                    f"  [Epoch {epoch}/{epochs} group {g_idx + 1}/{n_groups}] "
+                    f"group_loss={g_tr['train_loss_total']:.4f} | lr={optimizer.param_groups[0]['lr']:.2e}"
+                )
+                del g_loader, g_store
+                gc.collect()
+            denom = max(acc_frames, 1)
+            tr = {
+                "train_loss_total": acc_total / denom,
+                "train_loss_main": acc_main / denom,
+                "train_loss_cstick": acc_cstick / denom,
+                "train_loss_buttons": acc_btn / denom,
+            }
+            assert val_stateful_loader is not None
+            ev = evaluate_stateful_gru(model, val_stateful_loader, device, config)
+        elif stateful_bptt:
+            assert train_store is not None
             tr_loader = StatefulSequenceLoader(
                 train_store,
                 batch_size=bsz,
@@ -757,6 +847,7 @@ def run_full_train(
             assert val_stateful_loader is not None
             ev = evaluate_stateful_gru(model, val_stateful_loader, device, config)
         else:
+            assert train_store is not None
             tr = _run_train_batches(
                 model=model,
                 optimizer=optimizer,
@@ -831,15 +922,16 @@ def run_overfit_sanity(
     trunk_type = str(config["model"].get("trunk", "mlp")).lower()
     stateful_bptt = bool(config["model"].get("stateful_bptt", False))
 
+    default_self_char = int(CHARACTER_INFO[config["target_character"].upper()]["internal_id"])  # type: ignore[arg-type]
     last_metrics: Dict[str, float] = {}
     if trunk_type == "gru" and stateful_bptt:
         seq_len = int(config["model"].get("seq_len", 128))
         burn_in = int(config["train"].get("burn_in_frames", 16))
-        store = MeleeSequenceStore([shard_path], seq_len=seq_len)
+        store = MeleeSequenceStore([shard_path], seq_len=seq_len, default_self_char=default_self_char)
         # Use 2 slots for a single replay so span-dropout variance stays low without wasting 8x CPU time
         if len(store.replay_ranges) == 1:
             store.replay_ranges = store.replay_ranges * 2
-        eval_store = MeleeSequenceStore([shard_path], seq_len=seq_len)
+        eval_store = MeleeSequenceStore([shard_path], seq_len=seq_len, default_self_char=default_self_char)
         eval_loader = StatefulSequenceLoader(
             eval_store,
             batch_size=1,
@@ -944,30 +1036,39 @@ def main() -> None:
     parser.add_argument("--min-lr", type=float, default=None)
     parser.add_argument("--warmup-frac", type=float, default=None)
     parser.add_argument("--metrics-out", type=Path, default=None)
+    parser.add_argument("--train-shards-dir", type=Path, default=None)
+    parser.add_argument("--best-out", type=Path, default=None)
+    parser.add_argument("--latest-out", type=Path, default=None)
+    parser.add_argument("--reset-best-val", action="store_true")
+    parser.add_argument("--max-shards-in-ram", type=int, default=35)
     args = parser.parse_args()
 
     config_path = args.config.resolve()
     config = load_config(config_path)
     project_root = config_path.parent
 
+    def _res(p: Optional[Path]) -> Optional[Path]:
+        if p is None:
+            return None
+        return p if p.is_absolute() else (project_root / p)
+
     if args.full_train:
         epochs = int(args.epochs if args.epochs is not None else config["train"].get("full_train_epochs", 6))
-        resume = None
-        if args.resume is not None:
-            resume = args.resume if args.resume.is_absolute() else (project_root / args.resume)
-        metrics_out = None
-        if args.metrics_out is not None:
-            metrics_out = args.metrics_out if args.metrics_out.is_absolute() else (project_root / args.metrics_out)
         run_full_train(
             config=config,
             project_root=project_root,
             epochs=epochs,
-            resume_path=resume,
+            resume_path=_res(args.resume),
             batch_size=args.batch_size,
             lr=args.lr,
             min_lr=args.min_lr,
             warmup_frac=args.warmup_frac,
-            metrics_csv_path=metrics_out,
+            metrics_csv_path=_res(args.metrics_out),
+            train_shards_dir=_res(args.train_shards_dir),
+            best_out_path=_res(args.best_out),
+            latest_out_path=_res(args.latest_out),
+            reset_best_val=bool(args.reset_best_val),
+            max_shards_in_ram=int(args.max_shards_in_ram),
         )
     elif args.overfit_shard is not None:
         shard_path = args.overfit_shard if args.overfit_shard.is_absolute() else (project_root / args.overfit_shard)

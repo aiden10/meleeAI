@@ -19,13 +19,17 @@ from src.constants import (
 )
 
 
-def _load_concat_shards(shard_paths: Sequence[Path]) -> Tuple[Dict[str, torch.Tensor], List[Tuple[int, int]]]:
+def _load_concat_shards(
+    shard_paths: Sequence[Path],
+    default_self_char: Optional[int] = None,
+) -> Tuple[Dict[str, torch.Tensor], List[Tuple[int, int]]]:
     if not shard_paths:
         raise ValueError("Requires at least one shard path.")
 
     cont_list: List[torch.Tensor] = []
     self_act_list: List[torch.Tensor] = []
     opp_act_list: List[torch.Tensor] = []
+    self_char_list: List[torch.Tensor] = []
     opp_char_list: List[torch.Tensor] = []
     stage_list: List[torch.Tensor] = []
     prev_main_list: List[torch.Tensor] = []
@@ -36,6 +40,7 @@ def _load_concat_shards(shard_paths: Sequence[Path]) -> Tuple[Dict[str, torch.Te
     btn_list: List[torch.Tensor] = []
     replay_ranges: List[Tuple[int, int]] = []
 
+    has_self_char = True
     has_opp_char = True
     has_prev_action = True
 
@@ -53,6 +58,13 @@ def _load_concat_shards(shard_paths: Sequence[Path]) -> Tuple[Dict[str, torch.Te
         main_list.append(shard["target_main"])
         cstick_list.append(shard["target_cstick"])
         btn_list.append(shard["target_buttons"])
+
+        if "self_char" in shard:
+            self_char_list.append(shard["self_char"])
+        elif default_self_char is not None:
+            self_char_list.append(torch.full((n_frames,), int(default_self_char), dtype=torch.int8))
+        else:
+            has_self_char = False
 
         if "opp_char" in shard:
             opp_char_list.append(shard["opp_char"])
@@ -85,6 +97,8 @@ def _load_concat_shards(shard_paths: Sequence[Path]) -> Tuple[Dict[str, torch.Te
         "target_cstick": torch.cat(cstick_list, dim=0),
         "target_buttons": torch.cat(btn_list, dim=0),
     }
+    if has_self_char and self_char_list:
+        tensors["self_char"] = torch.cat(self_char_list, dim=0)
     if has_opp_char and opp_char_list:
         tensors["opp_char"] = torch.cat(opp_char_list, dim=0)
     if has_prev_action and prev_main_list:
@@ -151,9 +165,14 @@ def _mirror_cont_tensor(cont_sub: torch.Tensor, neg_idx: List[int], flip_idx: Li
 class MeleeShardDataset(Dataset):
     """Loads one or more compact .pt shards and exposes replay-boundary-safe K-frame windows (MLP)."""
 
-    def __init__(self, shard_paths: Sequence[Path], context_frames: int = 8) -> None:
+    def __init__(
+        self,
+        shard_paths: Sequence[Path],
+        context_frames: int = 8,
+        default_self_char: Optional[int] = None,
+    ) -> None:
         self.context_frames = int(context_frames)
-        tensors, replay_ranges = _load_concat_shards(shard_paths)
+        tensors, replay_ranges = _load_concat_shards(shard_paths, default_self_char=default_self_char)
 
         valid_parts: List[torch.Tensor] = []
         for r_start, r_end in replay_ranges:
@@ -171,6 +190,7 @@ class MeleeShardDataset(Dataset):
         self.target_main = tensors["target_main"]
         self.target_cstick = tensors["target_cstick"]
         self.target_buttons = tensors["target_buttons"]
+        self.self_char = tensors.get("self_char")
         self.opp_char = tensors.get("opp_char")
         self.prev_main = tensors.get("prev_main")
         self.prev_cstick = tensors.get("prev_cstick")
@@ -192,6 +212,8 @@ class MeleeShardDataset(Dataset):
             "opp_action": self.opp_action[s:e].to(torch.long),
             "stage_idx": self.stage_idx[s:e].to(torch.long),
         }
+        if self.self_char is not None:
+            window["self_char"] = self.self_char[s:e].to(torch.long)
         if self.opp_char is not None:
             window["opp_char"] = self.opp_char[s:e].to(torch.long)
         if self.prev_main is not None and self.prev_cstick is not None and self.prev_buttons is not None:
@@ -230,9 +252,14 @@ def create_dataloader(
 class MeleeSequenceStore:
     """Vectorized contiguous shard store supporting stateless chunks and stateful truncated BPTT."""
 
-    def __init__(self, shard_paths: Sequence[Path], seq_len: int = 64) -> None:
+    def __init__(
+        self,
+        shard_paths: Sequence[Path],
+        seq_len: int = 64,
+        default_self_char: Optional[int] = None,
+    ) -> None:
         self.seq_len = int(seq_len)
-        tensors, replay_ranges = _load_concat_shards(shard_paths)
+        tensors, replay_ranges = _load_concat_shards(shard_paths, default_self_char=default_self_char)
 
         all_starts: List[torch.Tensor] = []
         non_overlap_starts: List[torch.Tensor] = []
@@ -255,6 +282,7 @@ class MeleeSequenceStore:
         self.target_main = tensors["target_main"]
         self.target_cstick = tensors["target_cstick"]
         self.target_buttons = tensors["target_buttons"]
+        self.self_char = tensors.get("self_char")
         self.opp_char = tensors.get("opp_char")
         self.prev_main = tensors.get("prev_main")
         self.prev_cstick = tensors.get("prev_cstick")
@@ -317,6 +345,8 @@ def iter_sequence_batches(
             "opp_action": store.opp_action[idx].to(torch.long),
             "stage_idx": store.stage_idx[idx].to(torch.long),
         }
+        if store.self_char is not None:
+            window["self_char"] = store.self_char[idx].to(torch.long)
         if store.opp_char is not None:
             window["opp_char"] = store.opp_char[idx].to(torch.long)
         if store.prev_main is not None and store.prev_cstick is not None and store.prev_buttons is not None:
@@ -380,6 +410,7 @@ class StatefulSequenceLoader:
         B = self.batch_size
         L = self.seq_len
         cont_dim = int(self.store.cont.shape[1])
+        has_self_char = self.store.self_char is not None
         has_opp_char = self.store.opp_char is not None
         has_prev = (
             self.store.prev_main is not None
@@ -419,6 +450,7 @@ class StatefulSequenceLoader:
             self_act = torch.zeros((B, L), dtype=torch.long)
             opp_act = torch.zeros((B, L), dtype=torch.long)
             stage_idx = torch.zeros((B, L), dtype=torch.long)
+            self_char = torch.full((B, L), OPP_CHAR_UNKNOWN, dtype=torch.long) if has_self_char else None
             opp_char = torch.full((B, L), OPP_CHAR_UNKNOWN, dtype=torch.long) if has_opp_char else None
             prev_main = torch.zeros((B, L), dtype=torch.long) if has_prev else None
             prev_cstick = torch.zeros((B, L), dtype=torch.long) if has_prev else None
@@ -449,6 +481,8 @@ class StatefulSequenceLoader:
                 self_act[i, :avail] = self.store.self_action[s:e].to(torch.long)
                 opp_act[i, :avail] = self.store.opp_action[s:e].to(torch.long)
                 stage_idx[i, :avail] = self.store.stage_idx[s:e].to(torch.long)
+                if self_char is not None and self.store.self_char is not None:
+                    self_char[i, :avail] = self.store.self_char[s:e].to(torch.long)
                 if opp_char is not None and self.store.opp_char is not None:
                     opp_char[i, :avail] = self.store.opp_char[s:e].to(torch.long)
                 if (
@@ -483,6 +517,8 @@ class StatefulSequenceLoader:
                 "opp_action": opp_act,
                 "stage_idx": stage_idx,
             }
+            if self_char is not None:
+                window["self_char"] = self_char
             if opp_char is not None:
                 window["opp_char"] = opp_char
             if prev_main is not None and prev_cstick is not None and prev_buttons is not None:

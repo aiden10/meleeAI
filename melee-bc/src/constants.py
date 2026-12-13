@@ -18,12 +18,12 @@ import numpy as np
 CHARACTER_INFO: Dict[str, Dict[str, object]] = {
     "MARIO": {"slp_external_id": 8, "internal_id": 0, "libmelee_name": "MARIO", "hf_dir": "MARIO", "max_jumps": 2},
     "FOX": {"slp_external_id": 2, "internal_id": 1, "libmelee_name": "FOX", "hf_dir": "FOX", "max_jumps": 2},
-    "CAPTAIN_FALCON": {"slp_external_id": 0, "internal_id": 2, "libmelee_name": "CPTFALCON", "hf_dir": "CAPTAIN_FALCON", "max_jumps": 2},
-    "DONKEY_KONG": {"slp_external_id": 1, "internal_id": 3, "libmelee_name": "DK", "hf_dir": "DONKEY_KONG", "max_jumps": 2},
+    "CAPTAIN_FALCON": {"slp_external_id": 0, "internal_id": 2, "libmelee_name": "CPTFALCON", "hf_dir": "CPTFALCON", "max_jumps": 2},
+    "DONKEY_KONG": {"slp_external_id": 1, "internal_id": 3, "libmelee_name": "DK", "hf_dir": "DK", "max_jumps": 2},
     "KIRBY": {"slp_external_id": 4, "internal_id": 4, "libmelee_name": "KIRBY", "hf_dir": "KIRBY", "max_jumps": 6},
     "BOWSER": {"slp_external_id": 5, "internal_id": 5, "libmelee_name": "BOWSER", "hf_dir": "BOWSER", "max_jumps": 2},
     "LINK": {"slp_external_id": 6, "internal_id": 6, "libmelee_name": "LINK", "hf_dir": "LINK", "max_jumps": 2},
-    "SHEIK": {"slp_external_id": 19, "internal_id": 7, "libmelee_name": "SHEIK", "hf_dir": "SHEIK", "max_jumps": 2},
+    "SHEIK": {"slp_external_id": 19, "internal_id": 7, "libmelee_name": "SHEIK", "hf_dir": "ZELDA_SHEIK", "max_jumps": 2},
     "NESS": {"slp_external_id": 11, "internal_id": 8, "libmelee_name": "NESS", "hf_dir": "NESS", "max_jumps": 2},
     "PEACH": {"slp_external_id": 12, "internal_id": 9, "libmelee_name": "PEACH", "hf_dir": "PEACH", "max_jumps": 2},
     "ICE_CLIMBERS": {"slp_external_id": 14, "internal_id": 10, "libmelee_name": "POPO", "hf_dir": "ICE_CLIMBERS", "max_jumps": 2},
@@ -34,14 +34,44 @@ CHARACTER_INFO: Dict[str, Dict[str, object]] = {
     "MEWTWO": {"slp_external_id": 10, "internal_id": 16, "libmelee_name": "MEWTWO", "hf_dir": "MEWTWO", "max_jumps": 2},
     "LUIGI": {"slp_external_id": 7, "internal_id": 17, "libmelee_name": "LUIGI", "hf_dir": "LUIGI", "max_jumps": 2},
     "MARTH": {"slp_external_id": 9, "internal_id": 18, "libmelee_name": "MARTH", "hf_dir": "MARTH", "max_jumps": 2},
-    "ZELDA": {"slp_external_id": 18, "internal_id": 19, "libmelee_name": "ZELDA", "hf_dir": "ZELDA", "max_jumps": 2},
-    "YOUNG_LINK": {"slp_external_id": 21, "internal_id": 20, "libmelee_name": "YLINK", "hf_dir": "YOUNG_LINK", "max_jumps": 2},
-    "DR_MARIO": {"slp_external_id": 22, "internal_id": 21, "libmelee_name": "DOC", "hf_dir": "DR_MARIO", "max_jumps": 2},
+    "ZELDA": {"slp_external_id": 18, "internal_id": 19, "libmelee_name": "ZELDA", "hf_dir": "ZELDA_SHEIK", "max_jumps": 2},
+    "YOUNG_LINK": {"slp_external_id": 21, "internal_id": 20, "libmelee_name": "YLINK", "hf_dir": "YLINK", "max_jumps": 2},
+    "DR_MARIO": {"slp_external_id": 22, "internal_id": 21, "libmelee_name": "DOC", "hf_dir": "DOC", "max_jumps": 2},
     "FALCO": {"slp_external_id": 20, "internal_id": 22, "libmelee_name": "FALCO", "hf_dir": "FALCO", "max_jumps": 2},
     "PICHU": {"slp_external_id": 24, "internal_id": 23, "libmelee_name": "PICHU", "hf_dir": "PICHU", "max_jumps": 2},
-    "GAME_AND_WATCH": {"slp_external_id": 3, "internal_id": 24, "libmelee_name": "GAMEANDWATCH", "hf_dir": "GAME_AND_WATCH", "max_jumps": 2},
+    "GAME_AND_WATCH": {"slp_external_id": 3, "internal_id": 24, "libmelee_name": "GAMEANDWATCH", "hf_dir": "GAMEANDWATCH", "max_jumps": 2},
     "GANONDORF": {"slp_external_id": 25, "internal_id": 25, "libmelee_name": "GANONDORF", "hf_dir": "GANONDORF", "max_jumps": 2},
     "ROY": {"slp_external_id": 23, "internal_id": 26, "libmelee_name": "ROY", "hf_dir": "ROY", "max_jumps": 2},
+}
+
+# Canonical mapping for all 25 character folders in erickfm/slippi-public-dataset-v3.7
+# hf_dir -> {"ext_ids": tuple[int, ...], "int_ids": tuple[int, ...], "max_jumps": int, "allow_follower": bool}
+HF_MULTICHAR_DIRS: Dict[str, Dict[str, object]] = {
+    "BOWSER": {"ext_ids": (5,), "int_ids": (5,), "max_jumps": 2, "allow_follower": False},
+    "CPTFALCON": {"ext_ids": (0,), "int_ids": (2,), "max_jumps": 2, "allow_follower": False},
+    "DK": {"ext_ids": (1,), "int_ids": (3,), "max_jumps": 2, "allow_follower": False},
+    "DOC": {"ext_ids": (22,), "int_ids": (21,), "max_jumps": 2, "allow_follower": False},
+    "FALCO": {"ext_ids": (20,), "int_ids": (22,), "max_jumps": 2, "allow_follower": False},
+    "FOX": {"ext_ids": (2,), "int_ids": (1,), "max_jumps": 2, "allow_follower": False},
+    "GAMEANDWATCH": {"ext_ids": (3,), "int_ids": (24,), "max_jumps": 2, "allow_follower": False},
+    "GANONDORF": {"ext_ids": (25,), "int_ids": (25,), "max_jumps": 2, "allow_follower": False},
+    "ICE_CLIMBERS": {"ext_ids": (14,), "int_ids": (10,), "max_jumps": 2, "allow_follower": True},
+    "JIGGLYPUFF": {"ext_ids": (15,), "int_ids": (15,), "max_jumps": 6, "allow_follower": False},
+    "KIRBY": {"ext_ids": (4,), "int_ids": (4,), "max_jumps": 6, "allow_follower": False},
+    "LINK": {"ext_ids": (6,), "int_ids": (6,), "max_jumps": 2, "allow_follower": False},
+    "LUIGI": {"ext_ids": (7,), "int_ids": (17,), "max_jumps": 2, "allow_follower": False},
+    "MARIO": {"ext_ids": (8,), "int_ids": (0,), "max_jumps": 2, "allow_follower": False},
+    "MARTH": {"ext_ids": (9,), "int_ids": (18,), "max_jumps": 2, "allow_follower": False},
+    "MEWTWO": {"ext_ids": (10,), "int_ids": (16,), "max_jumps": 2, "allow_follower": False},
+    "NESS": {"ext_ids": (11,), "int_ids": (8,), "max_jumps": 2, "allow_follower": False},
+    "PEACH": {"ext_ids": (12,), "int_ids": (9,), "max_jumps": 2, "allow_follower": False},
+    "PICHU": {"ext_ids": (24,), "int_ids": (23,), "max_jumps": 2, "allow_follower": False},
+    "PIKACHU": {"ext_ids": (13,), "int_ids": (12,), "max_jumps": 2, "allow_follower": False},
+    "ROY": {"ext_ids": (23,), "int_ids": (26,), "max_jumps": 2, "allow_follower": False},
+    "SAMUS": {"ext_ids": (16,), "int_ids": (13,), "max_jumps": 2, "allow_follower": False},
+    "YLINK": {"ext_ids": (21,), "int_ids": (20,), "max_jumps": 2, "allow_follower": False},
+    "YOSHI": {"ext_ids": (17,), "int_ids": (14,), "max_jumps": 2, "allow_follower": False},
+    "ZELDA_SHEIK": {"ext_ids": (18, 19), "int_ids": (19, 7), "max_jumps": 2, "allow_follower": False},
 }
 
 # Stage mapping:
@@ -158,6 +188,7 @@ OPP_ACTION_MAX = 341
 OPP_CHAR_MAX_VALID = 26
 OPP_CHAR_UNKNOWN = 27
 OPP_CHAR_VOCAB = 28
+SELF_CHAR_VOCAB = 28
 NEUTRAL_STICK_RADIUS = 0.25
 TRIGGER_THRESHOLD = 0.85
 

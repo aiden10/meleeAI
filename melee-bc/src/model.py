@@ -13,6 +13,7 @@ from src.constants import (
     CSTICK_CENTROIDS,
     MAIN_STICK_CENTROIDS_V1,
     OPP_CHAR_VOCAB,
+    SELF_CHAR_VOCAB,
 )
 
 
@@ -66,6 +67,8 @@ class FrameEncoder(nn.Module):
         stage_emb_dim: int = 4,
         opp_char_vocab: int = 0,
         opp_char_emb_dim: int = 8,
+        self_char_vocab: int = 0,
+        self_char_emb_dim: int = 8,
         use_prev_action: bool = False,
         num_main_classes: int = len(MAIN_STICK_CENTROIDS_V1),
         prev_main_emb_dim: int = 8,
@@ -88,6 +91,13 @@ class FrameEncoder(nn.Module):
             dim += opp_char_emb_dim
         else:
             self.opp_char_emb = None
+
+        self.use_self_char = int(self_char_vocab) > 0
+        if self.use_self_char:
+            self.self_char_emb: Optional[nn.Embedding] = nn.Embedding(self_char_vocab, self_char_emb_dim)
+            dim += self_char_emb_dim
+        else:
+            self.self_char_emb = None
 
         self.use_prev_action = bool(use_prev_action)
         self.prev_main_mask_id = int(num_main_classes)
@@ -113,6 +123,7 @@ class FrameEncoder(nn.Module):
         opp_action: torch.Tensor,
         stage_idx: torch.Tensor,
         opp_char: Optional[torch.Tensor] = None,
+        self_char: Optional[torch.Tensor] = None,
         prev_main: Optional[torch.Tensor] = None,
         prev_cstick: Optional[torch.Tensor] = None,
         prev_buttons: Optional[torch.Tensor] = None,
@@ -128,6 +139,11 @@ class FrameEncoder(nn.Module):
             if opp_char is None:
                 opp_char = torch.full_like(stage_idx, OPP_CHAR_VOCAB - 1)
             parts.append(self.opp_char_emb(opp_char))
+
+        if self.use_self_char and self.self_char_emb is not None:
+            if self_char is None:
+                self_char = torch.full_like(stage_idx, SELF_CHAR_VOCAB - 1)
+            parts.append(self.self_char_emb(self_char))
 
         if self.use_prev_action and self.prev_main_emb is not None and self.prev_cstick_emb is not None:
             bsz, seq_len = self_action.shape
@@ -317,6 +333,7 @@ class MeleeBCModel(nn.Module):
         opp_action: torch.Tensor,
         stage_idx: torch.Tensor,
         opp_char: Optional[torch.Tensor] = None,
+        self_char: Optional[torch.Tensor] = None,
         prev_main: Optional[torch.Tensor] = None,
         prev_cstick: Optional[torch.Tensor] = None,
         prev_buttons: Optional[torch.Tensor] = None,
@@ -330,6 +347,7 @@ class MeleeBCModel(nn.Module):
             opp_action,
             stage_idx,
             opp_char=opp_char,
+            self_char=self_char,
             prev_main=prev_main,
             prev_cstick=prev_cstick,
             prev_buttons=prev_buttons,
@@ -345,6 +363,7 @@ class MeleeBCModel(nn.Module):
         opp_action: torch.Tensor,
         stage_idx: torch.Tensor,
         opp_char: Optional[torch.Tensor] = None,
+        self_char: Optional[torch.Tensor] = None,
         prev_main: Optional[torch.Tensor] = None,
         prev_cstick: Optional[torch.Tensor] = None,
         prev_buttons: Optional[torch.Tensor] = None,
@@ -359,6 +378,7 @@ class MeleeBCModel(nn.Module):
             opp_action,
             stage_idx,
             opp_char=opp_char,
+            self_char=self_char,
             prev_main=prev_main,
             prev_cstick=prev_cstick,
             prev_buttons=prev_buttons,
@@ -378,6 +398,8 @@ def build_model(config: Dict[str, Any]) -> MeleeBCModel:
     num_main = int(mcfg.get("num_main_classes", len(MAIN_STICK_CENTROIDS_V1)))
     opp_char_vocab = int(mcfg.get("opp_char_vocab", 0))
     opp_char_emb_dim = int(mcfg.get("opp_char_emb_dim", 8))
+    self_char_vocab = int(mcfg.get("self_char_vocab", 0))
+    self_char_emb_dim = int(mcfg.get("self_char_emb_dim", 8))
     use_prev_action = bool(mcfg.get("use_prev_action", False))
     prev_action_dropout = float(mcfg.get("prev_action_dropout", 0.4))
     prev_action_span_min = int(mcfg.get("prev_action_span_min", 4))
@@ -394,6 +416,8 @@ def build_model(config: Dict[str, Any]) -> MeleeBCModel:
         stage_emb_dim=int(mcfg["stage_emb_dim"]),
         opp_char_vocab=opp_char_vocab,
         opp_char_emb_dim=opp_char_emb_dim,
+        self_char_vocab=self_char_vocab,
+        self_char_emb_dim=self_char_emb_dim,
         use_prev_action=use_prev_action,
         num_main_classes=num_main,
         prev_action_dropout=prev_action_dropout,

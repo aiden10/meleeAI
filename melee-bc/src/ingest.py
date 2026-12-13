@@ -17,7 +17,14 @@ import torch
 from huggingface_hub import hf_hub_download
 from tqdm import tqdm
 
-from src.constants import CHARACTER_INFO, CONT_DIM, TRIGGER_THRESHOLD, build_stage_maps, load_stick_clusters
+from src.constants import (
+    CHARACTER_INFO,
+    CONT_DIM,
+    HF_MULTICHAR_DIRS,
+    TRIGGER_THRESHOLD,
+    build_stage_maps,
+    load_stick_clusters,
+)
 from src.encoding import (
     clamp_opp_char_ids,
     compute_finite_diff_velocities,
@@ -149,8 +156,9 @@ def parse_replay(
     config: Dict[str, Any],
     stage_maps: Dict[str, object],
     stick_centroids: Optional[np.ndarray] = None,
+    hf_dir_override: Optional[str] = None,
 ) -> Tuple[List[Dict[str, np.ndarray]], Optional[str]]:
-    """Parse and validate a single .slp file into 0, 1, or 2 (ditto) v2 trajectories."""
+    """Parse and validate a single .slp file into 0, 1, or 2 (ditto) v2/Phase-C trajectories."""
     try:
         game = peppi_py.read_slippi(str(slp_path))
     except BaseException as exc:
@@ -173,11 +181,20 @@ def parse_replay(
     stage_idx = slp_to_idx[stage_id]
     edge_x = float(stage_maps["idx_to_edge_x"][stage_idx])  # type: ignore[index]
 
-    target_char = config["target_character"].upper()
-    char_info = CHARACTER_INFO[target_char]
-    target_ext_id = int(char_info["slp_external_id"])  # type: ignore[arg-type]
-    target_int_id = int(char_info["internal_id"])  # type: ignore[arg-type]
-    max_jumps = int(char_info["max_jumps"])  # type: ignore[arg-type]
+    if hf_dir_override is not None:
+        mc_info = HF_MULTICHAR_DIRS[hf_dir_override]
+        allowed_ext_ids = tuple(int(x) for x in mc_info["ext_ids"])  # type: ignore[union-attr]
+        allowed_int_ids = tuple(int(x) for x in mc_info["int_ids"])  # type: ignore[union-attr]
+        max_jumps = int(mc_info["max_jumps"])  # type: ignore[arg-type]
+        allow_follower = bool(mc_info["allow_follower"])
+    else:
+        target_char = config["target_character"].upper()
+        char_info = CHARACTER_INFO[target_char]
+        allowed_ext_ids = (int(char_info["slp_external_id"]),)  # type: ignore[arg-type]
+        allowed_int_ids = (int(char_info["internal_id"]),)  # type: ignore[arg-type]
+        max_jumps = int(char_info["max_jumps"])  # type: ignore[arg-type]
+        allow_follower = False
+
     trigger_threshold = float(config["ingest"].get("trigger_threshold", TRIGGER_THRESHOLD))
 
     frames = game.frames
@@ -192,14 +209,14 @@ def parse_replay(
     if len(fids) < min_usable:
         return [], "too_short"
 
-    target_port_indices = [i for i, pl in enumerate(players) if int(pl.character) == target_ext_id]
+    target_port_indices = [i for i, pl in enumerate(players) if int(pl.character) in allowed_ext_ids]
     if not target_port_indices:
         return [], "target_char_missing"
 
     post_by_port: Dict[int, Dict[str, np.ndarray]] = {}
     for p_idx in range(2):
         port_data = frames.ports[p_idx]
-        if p_idx in target_port_indices and getattr(port_data, "follower", None) is not None:
+        if not allow_follower and p_idx in target_port_indices and getattr(port_data, "follower", None) is not None:
             return [], "target_has_follower"
         post_dict = _extract_post_dict(port_data.leader.post, keep_idx)
         if post_dict is None:
@@ -218,7 +235,7 @@ def parse_replay(
         self_post_full = post_by_port[self_idx]
         opp_post_full = post_by_port[opp_idx]
 
-        if not np.all(self_post_full["character"] == target_int_id):
+        if not np.all(np.isin(self_post_full["character"], allowed_int_ids)):
             skipped_reason = "mid_match_char_swap"
             continue
 
@@ -282,6 +299,7 @@ def parse_replay(
                 skipped_reason = "nan_after_encode"
                 continue
 
+            self_char = clamp_opp_char_ids(self_post_full["character"][sp][:obs_end])
             opp_char = clamp_opp_char_ids(opp_post_full["character"][sp][:obs_end])
 
             # Quantize entire span once: pre[t] -> prev_action at frame t; pre[t + delay] -> target at frame t
@@ -299,6 +317,7 @@ def parse_replay(
                     "cont": cont.astype(np.float16),
                     "self_action": self_action,
                     "opp_action": opp_action,
+                    "self_char": self_char,
                     "opp_char": opp_char,
                     "stage_idx": stage_arr,
                     "prev_main": all_main[:obs_end],
@@ -345,6 +364,7 @@ def ingest_batch(
     project_root: Path,
     show_progress: bool = True,
     download_workers: int = 4,
+    multichar: bool = False,
 ) -> Dict[str, Any]:
     """Download a batch of .slp files, parse into one compact v2 .pt shard, and clean up raw files."""
     paths = resolve_project_paths(config, project_root)
@@ -405,7 +425,14 @@ def ingest_batch(
             local_file = downloaded_map.get(rp)
             if local_file is None:
                 continue
-            trajs, reason = parse_replay(local_file, config, stage_maps, stick_centroids=stick_centroids)
+            hf_dir_ovr = rp.split("/", 1)[0] if multichar else None
+            trajs, reason = parse_replay(
+                local_file,
+                config,
+                stage_maps,
+                stick_centroids=stick_centroids,
+                hf_dir_override=hf_dir_ovr,
+            )
             if reason is not None:
                 skip_counts[reason] += 1
             else:
@@ -425,6 +452,7 @@ def ingest_batch(
             "cont": torch.from_numpy(np.concatenate([t["cont"] for t in all_trajs], axis=0)),
             "self_action": torch.from_numpy(np.concatenate([t["self_action"] for t in all_trajs], axis=0)),
             "opp_action": torch.from_numpy(np.concatenate([t["opp_action"] for t in all_trajs], axis=0)),
+            "self_char": torch.from_numpy(np.concatenate([t["self_char"] for t in all_trajs], axis=0)),
             "opp_char": torch.from_numpy(np.concatenate([t["opp_char"] for t in all_trajs], axis=0)),
             "stage_idx": torch.from_numpy(np.concatenate([t["stage_idx"] for t in all_trajs], axis=0)),
             "prev_main": torch.from_numpy(np.concatenate([t["prev_main"] for t in all_trajs], axis=0)),
@@ -501,10 +529,85 @@ def reingest_full_dataset(config: Dict[str, Any], project_root: Path, workers: i
     )
 
 
+def ingest_pretrain_dataset(
+    config: Dict[str, Any],
+    project_root: Path,
+    workers: int = 4,
+    chunk_size: int = 50,
+) -> None:
+    """Resumably ingest Phase C multi-char replays into character-balanced .pt shards (round-robin across all 25 chars)."""
+    paths = resolve_project_paths(config, project_root)
+    pm_path = paths["state_dir"] / "pretrain_manifest.json"
+    if not pm_path.is_file():
+        raise RuntimeError(f"Missing {pm_path}; run `python -m src.manifest --pretrain` first.")
+    cluster_path = paths["state_dir"] / "stick_clusters.json"
+    if not cluster_path.is_file():
+        raise RuntimeError(f"Missing {cluster_path}; fit symmetric stick clusters before ingesting.")
+
+    with open(pm_path, "r", encoding="utf-8") as f:
+        pm = json.load(f)
+
+    pretrain_dir = paths["pretrain_shards_dir"]
+    pretrain_dir.mkdir(parents=True, exist_ok=True)
+
+    # Interleave files round-robin across all 25 characters so every shard is roster-balanced
+    by_char: Dict[str, List[str]] = pm["by_character"]
+    sorted_chars = sorted(by_char.keys())
+    max_len = max((len(by_char[c]) for c in sorted_chars), default=0)
+    interleaved: List[str] = []
+    for i in range(max_len):
+        for c in sorted_chars:
+            if i < len(by_char[c]):
+                interleaved.append(by_char[c][i])
+
+    total_frames = 0
+    total_replays = 0
+    total_trajs = 0
+    n_chunks = (len(interleaved) + int(chunk_size) - 1) // int(chunk_size)
+
+    for shard_idx, s in enumerate(range(0, len(interleaved), int(chunk_size))):
+        chunk = interleaved[s : s + int(chunk_size)]
+        out_p = pretrain_dir / f"pretrain_{shard_idx:04d}.pt"
+        if out_p.exists():
+            existing = torch.load(out_p, map_location="cpu", weights_only=True)
+            n_f = int(existing["cont"].shape[0])
+            n_t = max(0, len(existing["replay_starts"]) - 1)
+            total_frames += n_f
+            total_trajs += n_t
+            continue
+
+        stats = ingest_batch(
+            chunk,
+            out_p,
+            config,
+            project_root,
+            show_progress=False,
+            download_workers=workers,
+            multichar=True,
+        )
+        total_frames += stats["frames"]
+        total_replays += stats["parsed_replays"]
+        total_trajs += stats["trajectories"]
+        if (shard_idx + 1) % 5 == 0 or (shard_idx + 1) == n_chunks:
+            print(
+                f"[Pretrain Ingest] shard {shard_idx + 1:3d}/{n_chunks}: "
+                f"batch_parsed={stats['parsed_replays']}/{stats['attempted']}, "
+                f"batch_frames={stats['frames']:,}, cum_frames={total_frames:,}, "
+                f"skips={stats['skipped_reasons']}"
+            )
+
+    print(
+        f"Multi-char pretrain ingest COMPLETE: shards={n_chunks}, "
+        f"newly_parsed={total_replays:,}, trajectories={total_trajs:,}, frames={total_frames:,}"
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest Slippi replays into compact v2 .pt shards.")
+    parser = argparse.ArgumentParser(description="Ingest Slippi replays into compact v2/Phase-C .pt shards.")
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parent.parent / "config.yaml")
     parser.add_argument("--reingest-all", action="store_true", help="Re-ingest entire locked val + train manifest.")
+    parser.add_argument("--ingest-pretrain", action="store_true", help="Ingest Phase C multi-char pretrain manifest.")
+    parser.add_argument("--chunk-size", type=int, default=50, help="Files per pretrain shard chunk.")
     parser.add_argument("--split", choices=["train", "val"], default="train")
     parser.add_argument("--start-idx", type=int, default=0)
     parser.add_argument("--count", type=int, default=10)
@@ -518,6 +621,10 @@ def main() -> None:
 
     if args.reingest_all:
         reingest_full_dataset(config, project_root, workers=args.workers)
+        return
+
+    if args.ingest_pretrain:
+        ingest_pretrain_dataset(config, project_root, workers=args.workers, chunk_size=args.chunk_size)
         return
 
     if args.output is None:

@@ -187,10 +187,15 @@ def _get_action_value(player_state: object) -> int:
     return int(getattr(action, "value", action))
 
 
-def _get_char_value(player_state: object) -> int:
+def get_player_char_id(player_state: object) -> int:
+    """Read internal character ID [0..26] (27 fallback) from a libmelee PlayerState."""
     ch = getattr(player_state, "character", OPP_CHAR_UNKNOWN)
     val = int(getattr(ch, "value", ch))
     return val if 0 <= val <= OPP_CHAR_MAX_VALID else OPP_CHAR_UNKNOWN
+
+
+def _get_char_value(player_state: object) -> int:
+    return get_player_char_id(player_state)
 
 
 def get_player_xy(player_state: object) -> Tuple[float, float]:
