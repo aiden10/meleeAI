@@ -17,7 +17,15 @@ from src.eval_live import evaluate_vs_cpu
 from src.ingest import ingest_batch
 from src.manifest import atomic_write_json, build_manifest, load_config, resolve_project_paths
 from src.model import build_model
-from src.train import evaluate, evaluate_gru, load_checkpoint, save_checkpoint, train_epochs, train_gru_steps
+from src.train import (
+    _attach_stick_clusters_to_config,
+    evaluate,
+    evaluate_gru,
+    load_checkpoint,
+    save_checkpoint,
+    train_epochs,
+    train_gru_steps,
+)
 
 METRICS_HEADER = [
     "batch_id",
@@ -101,6 +109,7 @@ def run_pipeline(
     config = load_config(config_path)
     project_root = config_path.parent
     paths = resolve_project_paths(config, project_root)
+    _attach_stick_clusters_to_config(config, project_root)
 
     for key in ("state_dir", "tmp_raw_dir", "train_shards_dir", "val_shards_dir", "checkpoints_dir"):
         paths[key].mkdir(parents=True, exist_ok=True)

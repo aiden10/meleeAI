@@ -1,4 +1,4 @@
-"""Training, full-shard cosine-decay training, validation metrics, checkpointing, and overfit sanity check."""
+"""Training, stateful BPTT full-shard cosine training, validation metrics, checkpointing, and overfit sanity check."""
 
 from __future__ import annotations
 
@@ -11,14 +11,15 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from src.constants import BUTTON_NAMES
-from src.dataset import MeleeSequenceStore, create_dataloader, iter_sequence_batches
+from src.constants import BUTTON_NAMES, load_stick_clusters
+from src.dataset import MeleeSequenceStore, StatefulSequenceLoader, create_dataloader, iter_sequence_batches
 from src.manifest import load_config, resolve_project_paths
-from src.model import MeleeBCModel, build_model
+from src.model import GRUTrunk, MeleeBCModel, build_model
 
 FULL_TRAIN_HEADER = [
     "epoch",
@@ -42,6 +43,7 @@ def compute_loss(
     outputs: Dict[str, torch.Tensor],
     targets: Dict[str, torch.Tensor],
     loss_weights: Dict[str, float],
+    loss_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     main_logits = outputs["main_logits"].reshape(-1, outputs["main_logits"].shape[-1])
     cstick_logits = outputs["cstick_logits"].reshape(-1, outputs["cstick_logits"].shape[-1])
@@ -50,6 +52,18 @@ def compute_loss(
     tgt_main = targets["main"].reshape(-1)
     tgt_cstick = targets["cstick"].reshape(-1)
     tgt_btn = targets["buttons"].reshape(-1, btn_logits.shape[-1])
+
+    if loss_mask is not None:
+        mask_flat = loss_mask.reshape(-1).to(dtype=torch.bool)
+        if not bool(mask_flat.any().item()):
+            zero = main_logits.sum() * 0.0
+            return zero, zero, zero, zero
+        main_logits = main_logits[mask_flat]
+        cstick_logits = cstick_logits[mask_flat]
+        btn_logits = btn_logits[mask_flat]
+        tgt_main = tgt_main[mask_flat]
+        tgt_cstick = tgt_cstick[mask_flat]
+        tgt_btn = tgt_btn[mask_flat]
 
     loss_main = F.cross_entropy(main_logits, tgt_main)
     loss_cstick = F.cross_entropy(cstick_logits, tgt_cstick)
@@ -102,6 +116,30 @@ def _move_batch(
     return w, t
 
 
+def _forward_model(
+    model: MeleeBCModel,
+    w: Dict[str, torch.Tensor],
+    target_buttons: Optional[torch.Tensor] = None,
+    hx: Optional[torch.Tensor] = None,
+    return_hidden: bool = False,
+    return_seq: bool = False,
+):
+    return model(
+        w["cont"],
+        w["self_action"],
+        w["opp_action"],
+        w["stage_idx"],
+        opp_char=w.get("opp_char"),
+        prev_main=w.get("prev_main"),
+        prev_cstick=w.get("prev_cstick"),
+        prev_buttons=w.get("prev_buttons"),
+        target_buttons=target_buttons,
+        hx=hx,
+        return_hidden=return_hidden,
+        return_seq=return_seq,
+    )
+
+
 def _run_train_batches(
     model: MeleeBCModel,
     optimizer: torch.optim.Optimizer,
@@ -128,13 +166,7 @@ def _run_train_batches(
         optimizer.zero_grad(set_to_none=True)
 
         with _autocast_ctx(device):
-            outputs = model(
-                w["cont"],
-                w["self_action"],
-                w["opp_action"],
-                w["stage_idx"],
-                return_seq=return_seq,
-            )
+            outputs = _forward_model(model, w, target_buttons=t["buttons"], return_seq=return_seq)
             loss, l_main, l_cstick, l_btn = compute_loss(outputs, t, loss_weights)
 
         if scaler is not None and scaler.is_enabled():
@@ -171,6 +203,205 @@ def _run_train_batches(
         "train_loss_main": sum_main / denom,
         "train_loss_cstick": sum_cstick / denom,
         "train_loss_buttons": sum_buttons / denom,
+    }
+
+
+def train_stateful_epoch(
+    model: MeleeBCModel,
+    optimizer: torch.optim.Optimizer,
+    loader: StatefulSequenceLoader,
+    device: torch.device,
+    config: Dict[str, Any],
+    scaler: Optional[torch.amp.GradScaler] = None,
+    scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
+    log_every: int = 250,
+) -> Dict[str, float]:
+    """Train one full epoch using Stateful Truncated BPTT across concurrent replay slots."""
+    assert isinstance(model.trunk, GRUTrunk), "Stateful BPTT requires GRUTrunk."
+    model.train()
+    loss_weights = config["train"]["loss_weights"]
+    grad_clip = float(config["train"]["grad_clip_norm"])
+
+    hx: Optional[torch.Tensor] = None
+    total_samples = 0
+    sum_total = 0.0
+    sum_main = 0.0
+    sum_cstick = 0.0
+    sum_buttons = 0.0
+
+    t0 = time.monotonic()
+    for step_idx, (window, targets, reset_mask, loss_mask) in enumerate(loader, start=1):
+        w, t = _move_batch(window, targets, device)
+        r_mask = reset_mask.to(device=device)
+        l_mask = loss_mask.to(device=device)
+        valid_frames = int(l_mask.sum().item())
+
+        bsz = int(w["cont"].shape[0])
+        if hx is None or hx.shape[1] != bsz:
+            hx = model.trunk.init_hidden(bsz, device=device)
+        else:
+            hx = hx.detach()
+            if bool(r_mask.any().item()):
+                hx = hx.clone()
+                hx[:, r_mask, :] = 0.0
+
+        optimizer.zero_grad(set_to_none=True)
+        with _autocast_ctx(device):
+            outputs, h_next = _forward_model(
+                model,
+                w,
+                target_buttons=t["buttons"],
+                hx=hx,
+                return_hidden=True,
+                return_seq=True,
+            )
+            loss, l_main, l_cstick, l_btn = compute_loss(outputs, t, loss_weights, loss_mask=l_mask)
+
+        hx = h_next.detach()
+        if valid_frames == 0:
+            if scheduler is not None:
+                scheduler.step()
+            continue
+
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+            optimizer.step()
+
+        if scheduler is not None:
+            scheduler.step()
+
+        total_samples += valid_frames
+        sum_total += float(loss.item()) * valid_frames
+        sum_main += float(l_main.item()) * valid_frames
+        sum_cstick += float(l_cstick.item()) * valid_frames
+        sum_buttons += float(l_btn.item()) * valid_frames
+
+        if log_every > 0 and step_idx % log_every == 0:
+            cur_lr = optimizer.param_groups[0]["lr"]
+            elapsed = time.monotonic() - t0
+            print(
+                f"  step {step_idx:5d} | lr={cur_lr:.2e} | "
+                f"running_loss={sum_total / max(total_samples, 1):.4f} | {elapsed:.1f}s"
+            )
+
+    denom = max(total_samples, 1)
+    return {
+        "train_loss_total": sum_total / denom,
+        "train_loss_main": sum_main / denom,
+        "train_loss_cstick": sum_cstick / denom,
+        "train_loss_buttons": sum_buttons / denom,
+    }
+
+
+@torch.no_grad()
+def evaluate_stateful_gru(
+    model: MeleeBCModel,
+    loader: StatefulSequenceLoader,
+    device: torch.device,
+    config: Dict[str, Any],
+) -> Dict[str, float]:
+    """Evaluate stateful GRU honestly using predicted buttons (no teacher forcing) with carried hx."""
+    assert isinstance(model.trunk, GRUTrunk), "Stateful eval requires GRUTrunk."
+    model.eval()
+    loss_weights = config["train"]["loss_weights"]
+
+    hx: Optional[torch.Tensor] = None
+    total_samples = 0
+    sum_total = 0.0
+    sum_main = 0.0
+    sum_cstick = 0.0
+    sum_buttons = 0.0
+
+    main_correct_all = 0
+    main_correct_non_neutral = 0
+    main_total_non_neutral = 0
+
+    n_btns = len(BUTTON_NAMES)
+    tp = torch.zeros(n_btns, dtype=torch.int64)
+    fp = torch.zeros(n_btns, dtype=torch.int64)
+    fn = torch.zeros(n_btns, dtype=torch.int64)
+
+    for window, targets, reset_mask, loss_mask in loader:
+        w, t = _move_batch(window, targets, device)
+        r_mask = reset_mask.to(device=device)
+        l_mask = loss_mask.to(device=device)
+
+        bsz = int(w["cont"].shape[0])
+        if hx is None or hx.shape[1] != bsz:
+            hx = model.trunk.init_hidden(bsz, device=device)
+        else:
+            if bool(r_mask.any().item()):
+                hx = hx.clone()
+                hx[:, r_mask, :] = 0.0
+
+        with _autocast_ctx(device):
+            # Honest validation: target_buttons=None so stick heads condition on predicted buttons
+            outputs, h_next = _forward_model(
+                model,
+                w,
+                target_buttons=None,
+                hx=hx,
+                return_hidden=True,
+                return_seq=True,
+            )
+            loss, l_main, l_cstick, l_btn = compute_loss(outputs, t, loss_weights, loss_mask=l_mask)
+
+        hx = h_next.detach()
+        mask_flat = l_mask.reshape(-1)
+        valid_frames = int(mask_flat.sum().item())
+        if valid_frames == 0:
+            continue
+
+        total_samples += valid_frames
+        sum_total += float(loss.item()) * valid_frames
+        sum_main += float(l_main.item()) * valid_frames
+        sum_cstick += float(l_cstick.item()) * valid_frames
+        sum_buttons += float(l_btn.item()) * valid_frames
+
+        pred_main = outputs["main_logits"].reshape(-1, outputs["main_logits"].shape[-1])[mask_flat].argmax(dim=-1)
+        tgt_main = t["main"].reshape(-1)[mask_flat]
+        main_correct_all += int((pred_main == tgt_main).sum().item())
+
+        non_neutral_mask = tgt_main != 0
+        nn_count = int(non_neutral_mask.sum().item())
+        if nn_count > 0:
+            main_total_non_neutral += nn_count
+            main_correct_non_neutral += int((pred_main[non_neutral_mask] == tgt_main[non_neutral_mask]).sum().item())
+
+        btn_logits_flat = outputs["button_logits"].reshape(-1, n_btns)[mask_flat]
+        tgt_btn_flat = t["buttons"].reshape(-1, n_btns)[mask_flat]
+        pred_btn = (torch.sigmoid(btn_logits_flat) >= 0.5).cpu()
+        tgt_btn = (tgt_btn_flat >= 0.5).cpu()
+        tp += (pred_btn & tgt_btn).sum(dim=0)
+        fp += (pred_btn & ~tgt_btn).sum(dim=0)
+        fn += (~pred_btn & tgt_btn).sum(dim=0)
+
+    denom = max(total_samples, 1)
+    f1_denom = 2 * tp + fp + fn
+    per_btn_f1 = torch.where(
+        f1_denom > 0,
+        (2.0 * tp.float()) / f1_denom.float(),
+        torch.zeros_like(f1_denom, dtype=torch.float32),
+    )
+    macro_f1 = float(per_btn_f1.mean().item())
+
+    return {
+        "val_loss_total": sum_total / denom,
+        "val_loss_main": sum_main / denom,
+        "val_loss_cstick": sum_cstick / denom,
+        "val_loss_buttons": sum_buttons / denom,
+        "val_main_acc_all": main_correct_all / denom,
+        "val_main_acc_non_neutral": (
+            (main_correct_non_neutral / main_total_non_neutral) if main_total_non_neutral > 0 else 0.0
+        ),
+        "val_button_macro_f1": macro_f1,
     }
 
 
@@ -273,13 +504,7 @@ def _evaluate_batches(
         bsz = int(t["main"].numel())
 
         with _autocast_ctx(device):
-            outputs = model(
-                w["cont"],
-                w["self_action"],
-                w["opp_action"],
-                w["stage_idx"],
-                return_seq=return_seq,
-            )
+            outputs = _forward_model(model, w, target_buttons=None, return_seq=return_seq)
             loss, l_main, l_cstick, l_btn = compute_loss(outputs, t, loss_weights)
 
         total_samples += bsz
@@ -393,6 +618,17 @@ def load_checkpoint(
     return ckpt
 
 
+def _attach_stick_clusters_to_config(config: Dict[str, Any], project_root: Path) -> Tuple[np.ndarray, np.ndarray]:
+    paths = resolve_project_paths(config, project_root)
+    cluster_path = paths["state_dir"] / "stick_clusters.json"
+    centroids, mirror_map = load_stick_clusters(cluster_path if cluster_path.is_file() else None)
+    if config["model"].get("num_main_classes") is None or int(config["model"].get("num_main_classes", 17)) == len(centroids):
+        config["model"]["num_main_classes"] = int(len(centroids))
+        config["model"]["stick_centroids"] = centroids.tolist()
+        config["model"]["stick_mirror_map"] = mirror_map.tolist()
+    return centroids, mirror_map
+
+
 def run_full_train(
     config: Dict[str, Any],
     project_root: Path,
@@ -411,6 +647,8 @@ def run_full_train(
     if not train_shard_paths or not val_shard_paths:
         raise RuntimeError("Full train requires both train and val shards to be present.")
 
+    _, mirror_map = _attach_stick_clusters_to_config(config, project_root)
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_model(config).to(device)
     best_val_loss = float("inf")
@@ -423,19 +661,46 @@ def run_full_train(
         print(f"Loaded weights from {resume_path} (starting best_val_loss={best_val_loss:.4f})")
 
     tcfg = config["train"]
+    mcfg = config["model"]
     base_lr = float(lr if lr is not None else tcfg["lr"])
     target_min_lr = float(min_lr if min_lr is not None else tcfg.get("min_lr", 3e-5))
     w_frac = float(warmup_frac if warmup_frac is not None else tcfg.get("warmup_frac", 0.05))
     bsz = int(batch_size if batch_size is not None else tcfg.get("full_train_batch_size", 128))
-    seq_len = int(config["model"].get("seq_len", 64))
+    seq_len = int(mcfg.get("seq_len", 64))
+    stateful_bptt = bool(mcfg.get("stateful_bptt", False))
+    burn_in_frames = int(tcfg.get("burn_in_frames", 16))
+    mirror_prob = float(tcfg.get("mirror_prob", 0.5)) if stateful_bptt else 0.0
     loss_weights = tcfg["loss_weights"]
     grad_clip = float(tcfg["grad_clip_norm"])
 
     train_store = MeleeSequenceStore(train_shard_paths, seq_len=seq_len)
     val_store = MeleeSequenceStore(val_shard_paths, seq_len=seq_len)
-    steps_per_epoch = math.ceil(int(train_store.non_overlapping_starts.shape[0]) / bsz)
-    total_steps = steps_per_epoch * int(epochs)
 
+    if stateful_bptt:
+        probe_loader = StatefulSequenceLoader(
+            train_store,
+            batch_size=bsz,
+            seq_len=seq_len,
+            burn_in_frames=burn_in_frames,
+            shuffle_replays=True,
+            mirror_prob=mirror_prob,
+            main_mirror_map=mirror_map,
+        )
+        steps_per_epoch = probe_loader.estimate_steps()
+        val_stateful_loader = StatefulSequenceLoader(
+            val_store,
+            batch_size=bsz,
+            seq_len=seq_len,
+            burn_in_frames=burn_in_frames,
+            shuffle_replays=False,
+            mirror_prob=0.0,
+            main_mirror_map=mirror_map,
+        )
+    else:
+        steps_per_epoch = math.ceil(int(train_store.non_overlapping_starts.shape[0]) / bsz)
+        val_stateful_loader = None
+
+    total_steps = steps_per_epoch * int(epochs)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=base_lr,
@@ -459,27 +724,53 @@ def run_full_train(
     latest_ckpt = paths["checkpoints_dir"] / "latest.pt"
 
     print(
-        f"Full-train starting: shards={len(train_shard_paths)} ({train_store.total_frames:,} frames), "
-        f"val={val_store.non_overlapping_frames:,} frames, epochs={epochs}, "
-        f"bsz={bsz}, seq_len={seq_len}, steps/epoch~{steps_per_epoch}, lr={base_lr:.1e}->{target_min_lr:.1e}"
+        f"Full-train starting (stateful_bptt={stateful_bptt}, mirror_prob={mirror_prob}): "
+        f"shards={len(train_shard_paths)} ({train_store.total_frames:,} frames, {len(train_store.replay_ranges)} trajs), "
+        f"val={val_store.total_frames:,} frames, epochs={epochs}, bsz={bsz}, seq_len={seq_len}, "
+        f"steps/epoch~{steps_per_epoch}, lr={base_lr:.1e}->{target_min_lr:.1e}"
     )
 
     last_val: Dict[str, float] = {}
     for epoch in range(1, int(epochs) + 1):
         ep_t0 = time.monotonic()
-        tr = _run_train_batches(
-            model=model,
-            optimizer=optimizer,
-            batch_iter=iter_sequence_batches(train_store, batch_size=bsz, shuffle=True, max_steps=None, random_phase=True),
-            device=device,
-            loss_weights=loss_weights,
-            grad_clip=grad_clip,
-            return_seq=True,
-            scaler=scaler,
-            scheduler=scheduler,
-            log_every=500,
-        )
-        ev = evaluate_gru(model, val_store, device, config)
+        if stateful_bptt:
+            tr_loader = StatefulSequenceLoader(
+                train_store,
+                batch_size=bsz,
+                seq_len=seq_len,
+                burn_in_frames=burn_in_frames,
+                shuffle_replays=True,
+                mirror_prob=mirror_prob,
+                main_mirror_map=mirror_map,
+                seed=int(config.get("seed", 42)) + epoch,
+            )
+            tr = train_stateful_epoch(
+                model=model,
+                optimizer=optimizer,
+                loader=tr_loader,
+                device=device,
+                config=config,
+                scaler=scaler,
+                scheduler=scheduler,
+                log_every=250,
+            )
+            assert val_stateful_loader is not None
+            ev = evaluate_stateful_gru(model, val_stateful_loader, device, config)
+        else:
+            tr = _run_train_batches(
+                model=model,
+                optimizer=optimizer,
+                batch_iter=iter_sequence_batches(train_store, batch_size=bsz, shuffle=True, max_steps=None, random_phase=True),
+                device=device,
+                loss_weights=loss_weights,
+                grad_clip=grad_clip,
+                return_seq=True,
+                scaler=scaler,
+                scheduler=scheduler,
+                log_every=500,
+            )
+            ev = evaluate_gru(model, val_store, device, config)
+
         elapsed = round(time.monotonic() - ep_t0, 1)
         cur_lr = float(optimizer.param_groups[0]["lr"])
         last_val = {**tr, **ev}
@@ -524,10 +815,12 @@ def run_full_train(
 def run_overfit_sanity(
     shard_path: Path,
     config: Dict[str, Any],
+    project_root: Path,
     epochs: int = 30,
     batch_size: int = 64,
     lr: float = 3e-4,
 ) -> Dict[str, float]:
+    _, mirror_map = _attach_stick_clusters_to_config(config, project_root)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_model(config).to(device)
     optimizer = torch.optim.AdamW(
@@ -536,8 +829,49 @@ def run_overfit_sanity(
         weight_decay=float(config["train"]["weight_decay"]),
     )
     trunk_type = str(config["model"].get("trunk", "mlp")).lower()
+    stateful_bptt = bool(config["model"].get("stateful_bptt", False))
 
     last_metrics: Dict[str, float] = {}
+    if trunk_type == "gru" and stateful_bptt:
+        seq_len = int(config["model"].get("seq_len", 128))
+        burn_in = int(config["train"].get("burn_in_frames", 16))
+        store = MeleeSequenceStore([shard_path], seq_len=seq_len)
+        # Use 2 slots for a single replay so span-dropout variance stays low without wasting 8x CPU time
+        if len(store.replay_ranges) == 1:
+            store.replay_ranges = store.replay_ranges * 2
+        eval_store = MeleeSequenceStore([shard_path], seq_len=seq_len)
+        eval_loader = StatefulSequenceLoader(
+            eval_store,
+            batch_size=1,
+            seq_len=seq_len,
+            burn_in_frames=burn_in,
+            shuffle_replays=False,
+            mirror_prob=0.0,
+            main_mirror_map=mirror_map,
+        )
+        for epoch in range(1, epochs + 1):
+            tr_loader = StatefulSequenceLoader(
+                store,
+                batch_size=min(2, len(store.replay_ranges)),
+                seq_len=seq_len,
+                burn_in_frames=burn_in,
+                shuffle_replays=False,
+                mirror_prob=0.0,
+                main_mirror_map=mirror_map,
+            )
+            tr = train_stateful_epoch(model, optimizer, tr_loader, device, config, log_every=0)
+            if epoch in (1, 5, 10, 20, 30, 40, epochs):
+                ev = evaluate_stateful_gru(model, eval_loader, device, config)
+                last_metrics = {**tr, **ev}
+                print(
+                    f"[Stateful GRU] Epoch {epoch:2d}/{epochs} | "
+                    f"train_loss={tr['train_loss_total']:.4f} | "
+                    f"eval_loss={ev['val_loss_total']:.4f} | "
+                    f"main_acc_nn={ev['val_main_acc_non_neutral']:.4f} | "
+                    f"btn_macro_f1={ev['val_button_macro_f1']:.4f}"
+                )
+        return last_metrics
+
     if trunk_type == "gru":
         seq_len = int(config["model"].get("seq_len", 64))
         store = MeleeSequenceStore([shard_path], seq_len=seq_len)
@@ -617,7 +951,7 @@ def main() -> None:
     project_root = config_path.parent
 
     if args.full_train:
-        epochs = int(args.epochs if args.epochs is not None else config["train"].get("full_train_epochs", 5))
+        epochs = int(args.epochs if args.epochs is not None else config["train"].get("full_train_epochs", 6))
         resume = None
         if args.resume is not None:
             resume = args.resume if args.resume.is_absolute() else (project_root / args.resume)
@@ -640,6 +974,7 @@ def main() -> None:
         metrics = run_overfit_sanity(
             shard_path=shard_path,
             config=config,
+            project_root=project_root,
             epochs=int(args.epochs if args.epochs is not None else 30),
             batch_size=int(args.batch_size if args.batch_size is not None else 64),
             lr=float(args.lr if args.lr is not None else 3e-4),

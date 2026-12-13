@@ -1,11 +1,13 @@
-"""Batch downloader -> peppi-py parser -> compact .pt shard writer -> cleanup."""
+"""Batch downloader -> peppi-py parser -> compact v2 .pt shard writer -> cleanup."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,8 +17,9 @@ import torch
 from huggingface_hub import hf_hub_download
 from tqdm import tqdm
 
-from src.constants import CHARACTER_INFO, build_stage_maps
+from src.constants import CHARACTER_INFO, CONT_DIM, TRIGGER_THRESHOLD, build_stage_maps, load_stick_clusters
 from src.encoding import (
+    clamp_opp_char_ids,
     compute_finite_diff_velocities,
     encode_buttons,
     encode_frame_arrays,
@@ -103,7 +106,6 @@ def _extract_pre_dict(pre: Any, indices: np.ndarray) -> Optional[Dict[str, np.nd
     btn_phys = _arrow_to_numpy(pre.buttons_physical, np.uint32)[indices]
     trig_l = _arrow_to_numpy(pre.triggers_physical.l, np.float32)[indices]
     trig_r = _arrow_to_numpy(pre.triggers_physical.r, np.float32)[indices]
-    trig_log = _arrow_to_numpy(pre.triggers, np.float32)[indices] if pre.triggers is not None else None
 
     for arr in (joy_x, joy_y, c_x, c_y, trig_l, trig_r):
         if not np.all(np.isfinite(arr)):
@@ -117,7 +119,6 @@ def _extract_pre_dict(pre: Any, indices: np.ndarray) -> Optional[Dict[str, np.nd
         "btn_phys": btn_phys,
         "trig_l": trig_l,
         "trig_r": trig_r,
-        "trig_log": trig_log,
     }
 
 
@@ -147,8 +148,9 @@ def parse_replay(
     slp_path: Path,
     config: Dict[str, Any],
     stage_maps: Dict[str, object],
+    stick_centroids: Optional[np.ndarray] = None,
 ) -> Tuple[List[Dict[str, np.ndarray]], Optional[str]]:
-    """Parse and validate a single .slp file into 0, 1, or 2 (ditto) trajectories."""
+    """Parse and validate a single .slp file into 0, 1, or 2 (ditto) v2 trajectories."""
     try:
         game = peppi_py.read_slippi(str(slp_path))
     except BaseException as exc:
@@ -176,6 +178,7 @@ def parse_replay(
     target_ext_id = int(char_info["slp_external_id"])  # type: ignore[arg-type]
     target_int_id = int(char_info["internal_id"])  # type: ignore[arg-type]
     max_jumps = int(char_info["max_jumps"])  # type: ignore[arg-type]
+    trigger_threshold = float(config["ingest"].get("trigger_threshold", TRIGGER_THRESHOLD))
 
     frames = game.frames
     if frames is None or len(frames.ports) != 2:
@@ -189,7 +192,6 @@ def parse_replay(
     if len(fids) < min_usable:
         return [], "too_short"
 
-    # Locate candidate target ports by CSS external ID
     target_port_indices = [i for i, pl in enumerate(players) if int(pl.character) == target_ext_id]
     if not target_port_indices:
         return [], "target_char_missing"
@@ -216,7 +218,6 @@ def parse_replay(
         self_post_full = post_by_port[self_idx]
         opp_post_full = post_by_port[opp_idx]
 
-        # Reject Zelda/Sheik or mid-match character swap on target port
         if not np.all(self_post_full["character"] == target_int_id):
             skipped_reason = "mid_match_char_swap"
             continue
@@ -231,7 +232,6 @@ def parse_replay(
             if span_len <= delay:
                 continue
 
-            # Slice contiguous span first, then compute finite-diff velocities within span
             sx = self_post_full["x"][sp]
             sy = self_post_full["y"][sp]
             s_gnd = self_post_full["on_ground"][sp]
@@ -242,7 +242,6 @@ def parse_replay(
             o_gnd = opp_post_full["on_ground"][sp]
             o_vx_air, o_vx_gnd, o_vy = compute_finite_diff_velocities(ox, oy, o_gnd)
 
-            # Frame alignment: post[t] -> pre[t + delay]
             obs_end = span_len - delay
             cont, self_action, opp_action, stage_arr = encode_frame_arrays(
                 self_x=sx[:obs_end],
@@ -275,20 +274,24 @@ def parse_replay(
                 stage_idx=stage_idx,
                 stage_edge_x=edge_x,
                 max_jumps=max_jumps,
+                opp_jumps_left=opp_post_full["jumps"][sp][:obs_end],
+                cont_dim=CONT_DIM,
             )
 
             if not np.all(np.isfinite(cont)):
                 skipped_reason = "nan_after_encode"
                 continue
 
-            trig_log = pre_full["trig_log"][sp][delay:] if pre_full["trig_log"] is not None else None
-            target_main = quantize_main_stick(pre_full["joy_x"][sp][delay:], pre_full["joy_y"][sp][delay:])
-            target_cstick = quantize_cstick(pre_full["c_x"][sp][delay:], pre_full["c_y"][sp][delay:])
-            target_buttons = encode_buttons(
-                pre_full["btn_phys"][sp][delay:],
-                pre_full["trig_l"][sp][delay:],
-                pre_full["trig_r"][sp][delay:],
-                trig_log,
+            opp_char = clamp_opp_char_ids(opp_post_full["character"][sp][:obs_end])
+
+            # Quantize entire span once: pre[t] -> prev_action at frame t; pre[t + delay] -> target at frame t
+            all_main = quantize_main_stick(pre_full["joy_x"][sp], pre_full["joy_y"][sp], centroids=stick_centroids)
+            all_cstick = quantize_cstick(pre_full["c_x"][sp], pre_full["c_y"][sp])
+            all_buttons = encode_buttons(
+                pre_full["btn_phys"][sp],
+                pre_full["trig_l"][sp],
+                pre_full["trig_r"][sp],
+                trigger_threshold=trigger_threshold,
             )
 
             trajectories.append(
@@ -296,10 +299,14 @@ def parse_replay(
                     "cont": cont.astype(np.float16),
                     "self_action": self_action,
                     "opp_action": opp_action,
+                    "opp_char": opp_char,
                     "stage_idx": stage_arr,
-                    "target_main": target_main,
-                    "target_cstick": target_cstick,
-                    "target_buttons": target_buttons,
+                    "prev_main": all_main[:obs_end],
+                    "prev_cstick": all_cstick[:obs_end],
+                    "prev_buttons": all_buttons[:obs_end],
+                    "target_main": all_main[delay:],
+                    "target_cstick": all_cstick[delay:],
+                    "target_buttons": all_buttons[delay:],
                 }
             )
 
@@ -337,8 +344,9 @@ def ingest_batch(
     config: Dict[str, Any],
     project_root: Path,
     show_progress: bool = True,
+    download_workers: int = 4,
 ) -> Dict[str, Any]:
-    """Download a batch of .slp files, parse into one compact .pt shard, and clean up raw files."""
+    """Download a batch of .slp files, parse into one compact v2 .pt shard, and clean up raw files."""
     paths = resolve_project_paths(config, project_root)
     tmp_raw_dir = paths["tmp_raw_dir"]
     tmp_cache_dir = tmp_raw_dir / "_hf_cache"
@@ -347,6 +355,8 @@ def ingest_batch(
 
     repo_id = config["hf_repo_id"]
     stage_maps = build_stage_maps(config["stages"])
+    cluster_path = paths["state_dir"] / "stick_clusters.json"
+    stick_centroids, _ = load_stick_clusters(cluster_path if cluster_path.is_file() else None)
 
     all_trajs: List[Dict[str, np.ndarray]] = []
     skip_counts: Counter[str] = Counter()
@@ -356,23 +366,46 @@ def ingest_batch(
         _clear_directory(tmp_raw_dir)
         tmp_cache_dir.mkdir(parents=True, exist_ok=True)
 
-        iterator = tqdm(file_paths, desc=f"Ingest -> {output_shard_path.name}", disable=not show_progress)
-        for rel_path in iterator:
-            try:
-                local_file = Path(
-                    hf_hub_download(
-                        repo_id=repo_id,
-                        filename=rel_path,
-                        repo_type="dataset",
-                        local_dir=str(tmp_raw_dir),
-                        cache_dir=str(tmp_cache_dir),
+        def _download_one(rel_p: str) -> Tuple[str, Optional[Path], Optional[str]]:
+            for attempt in range(2):
+                try:
+                    lf = Path(
+                        hf_hub_download(
+                            repo_id=repo_id,
+                            filename=rel_p,
+                            repo_type="dataset",
+                            local_dir=str(tmp_raw_dir),
+                            cache_dir=str(tmp_cache_dir),
+                        )
                     )
-                )
-            except Exception as exc:
-                skip_counts[f"download_error:{type(exc).__name__}"] += 1
-                continue
+                    return rel_p, lf, None
+                except Exception as exc:
+                    if attempt == 1:
+                        return rel_p, None, f"download_error:{type(exc).__name__}"
+            return rel_p, None, "download_error:Unknown"
 
-            trajs, reason = parse_replay(local_file, config, stage_maps)
+        # Preserve deterministic replay ordering by mapping rel_path -> local_path
+        downloaded_map: Dict[str, Optional[Path]] = {}
+        with ThreadPoolExecutor(max_workers=max(1, int(download_workers))) as pool:
+            futs = [pool.submit(_download_one, rp) for rp in file_paths]
+            for fut in tqdm(
+                as_completed(futs),
+                total=len(futs),
+                desc=f"Ingest -> {output_shard_path.name}",
+                disable=not show_progress,
+            ):
+                rp, lf, err = fut.result()
+                if err is not None:
+                    skip_counts[err] += 1
+                    downloaded_map[rp] = None
+                else:
+                    downloaded_map[rp] = lf
+
+        for rp in file_paths:
+            local_file = downloaded_map.get(rp)
+            if local_file is None:
+                continue
+            trajs, reason = parse_replay(local_file, config, stage_maps, stick_centroids=stick_centroids)
             if reason is not None:
                 skip_counts[reason] += 1
             else:
@@ -392,7 +425,11 @@ def ingest_batch(
             "cont": torch.from_numpy(np.concatenate([t["cont"] for t in all_trajs], axis=0)),
             "self_action": torch.from_numpy(np.concatenate([t["self_action"] for t in all_trajs], axis=0)),
             "opp_action": torch.from_numpy(np.concatenate([t["opp_action"] for t in all_trajs], axis=0)),
+            "opp_char": torch.from_numpy(np.concatenate([t["opp_char"] for t in all_trajs], axis=0)),
             "stage_idx": torch.from_numpy(np.concatenate([t["stage_idx"] for t in all_trajs], axis=0)),
+            "prev_main": torch.from_numpy(np.concatenate([t["prev_main"] for t in all_trajs], axis=0)),
+            "prev_cstick": torch.from_numpy(np.concatenate([t["prev_cstick"] for t in all_trajs], axis=0)),
+            "prev_buttons": torch.from_numpy(np.concatenate([t["prev_buttons"] for t in all_trajs], axis=0)),
             "target_main": torch.from_numpy(np.concatenate([t["target_main"] for t in all_trajs], axis=0)),
             "target_cstick": torch.from_numpy(np.concatenate([t["target_cstick"] for t in all_trajs], axis=0)),
             "target_buttons": torch.from_numpy(np.concatenate([t["target_buttons"] for t in all_trajs], axis=0)),
@@ -412,29 +449,88 @@ def ingest_batch(
     }
 
 
+def reingest_full_dataset(config: Dict[str, Any], project_root: Path, workers: int = 4) -> None:
+    """Clear old shards and re-ingest locked val + full train split into v2 shards once."""
+    paths = resolve_project_paths(config, project_root)
+    with open(paths["state_dir"] / "manifest.json", "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    cluster_path = paths["state_dir"] / "stick_clusters.json"
+    if not cluster_path.is_file():
+        raise RuntimeError(f"Missing {cluster_path}; fit symmetric stick clusters before re-ingesting.")
+
+    val_dir = paths["val_shards_dir"]
+    train_dir = paths["train_shards_dir"]
+    val_dir.mkdir(parents=True, exist_ok=True)
+    train_dir.mkdir(parents=True, exist_ok=True)
+
+    # Remove old v1 shards before writing v2 shards
+    for d in (val_dir, train_dir):
+        for old_pt in d.glob("*.pt"):
+            old_pt.unlink()
+
+    val_files: List[str] = manifest["val_files"]
+    val_chunk = int(config["ingest"]["val_chunk_size"])
+    val_total_frames = 0
+    val_shard_idx = 0
+    for s in range(0, len(val_files), val_chunk):
+        chunk = val_files[s : s + val_chunk]
+        out_p = val_dir / f"val_{val_shard_idx:04d}.pt"
+        stats = ingest_batch(chunk, out_p, config, project_root, download_workers=workers)
+        print(f"Val {val_shard_idx:04d} ({s}..{s + len(chunk)}/{len(val_files)}): {stats}")
+        if stats["shard_written"]:
+            val_shard_idx += 1
+            val_total_frames += stats["frames"]
+
+    train_files: List[str] = manifest["train_files"]
+    train_chunk = int(config["ingest"]["batch_size"])
+    train_total_frames = 0
+    train_shard_idx = 0
+    for s in range(0, len(train_files), train_chunk):
+        chunk = train_files[s : s + train_chunk]
+        out_p = train_dir / f"batch_{train_shard_idx:04d}.pt"
+        stats = ingest_batch(chunk, out_p, config, project_root, download_workers=workers)
+        print(f"Train {train_shard_idx:04d} ({s}..{s + len(chunk)}/{len(train_files)}): {stats}")
+        if stats["shard_written"]:
+            train_shard_idx += 1
+            train_total_frames += stats["frames"]
+
+    print(
+        f"Re-ingest COMPLETE: val_shards={val_shard_idx} ({val_total_frames:,} frames), "
+        f"train_shards={train_shard_idx} ({train_total_frames:,} frames)"
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest a slice of manifest replays into a .pt shard.")
+    parser = argparse.ArgumentParser(description="Ingest Slippi replays into compact v2 .pt shards.")
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parent.parent / "config.yaml")
+    parser.add_argument("--reingest-all", action="store_true", help="Re-ingest entire locked val + train manifest.")
     parser.add_argument("--split", choices=["train", "val"], default="train")
     parser.add_argument("--start-idx", type=int, default=0)
     parser.add_argument("--count", type=int, default=10)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
 
     config_path = args.config.resolve()
     config = load_config(config_path)
     project_root = config_path.parent
+
+    if args.reingest_all:
+        reingest_full_dataset(config, project_root, workers=args.workers)
+        return
+
+    if args.output is None:
+        raise SystemExit("Provide --output <path> or --reingest-all")
+
     paths = resolve_project_paths(config, project_root)
-
-    import json
-
     with open(paths["state_dir"] / "manifest.json", "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
     files = manifest["train_files"] if args.split == "train" else manifest["val_files"]
     batch_files = files[args.start_idx : args.start_idx + args.count]
     out_path = args.output if args.output.is_absolute() else (project_root / args.output)
-    stats = ingest_batch(batch_files, out_path, config, project_root)
+    stats = ingest_batch(batch_files, out_path, config, project_root, download_workers=args.workers)
     print("Ingest stats:", stats)
 
 

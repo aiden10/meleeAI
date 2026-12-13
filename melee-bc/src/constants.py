@@ -1,15 +1,17 @@
-"""Canonical constants, character/stage mappings, stick centroids, and button bitmasks."""
+"""Canonical constants, character/stage mappings, stick centroids, mirror maps, and button bitmasks."""
 
 from __future__ import annotations
 
+import json
 import math
-from typing import Dict, List, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 # Character mapping:
 # slp_external_id: CSS character ID in .slp game.start.players
-# internal_id: In-game character ID in .slp post.character and libmelee.Character
+# internal_id: In-game character ID in .slp post.character and libmelee.Character (0..26)
 # libmelee_name: Enum member name in melee.Character
 # hf_dir: Directory name in erickfm/slippi-public-dataset-v3.7
 # max_jumps: Maximum air/ground jumps for normalization
@@ -90,8 +92,8 @@ def build_stage_maps(stage_names: List[str]) -> Dict[str, object]:
     }
 
 
-def _build_main_stick_centroids() -> np.ndarray:
-    """17 deterministic main stick centroids: 0=neutral, 1..8=0.55 ring, 9..16=1.0 ring."""
+def _build_legacy_main_stick_centroids() -> Tuple[np.ndarray, np.ndarray]:
+    """Legacy v1 17-class main stick centroids + exact horizontal mirror map."""
     centroids = np.zeros((17, 2), dtype=np.float32)
     for k in range(8):
         angle = math.radians(k * 45.0)
@@ -99,10 +101,30 @@ def _build_main_stick_centroids() -> np.ndarray:
         cy = math.sin(angle)
         centroids[1 + k] = (0.55 * cx, 0.55 * cy)
         centroids[9 + k] = (1.0 * cx, 1.0 * cy)
-    return centroids
+    # 0->0; octants 0<->4, 1<->3, 2<->2, 5<->7, 6<->6
+    oct_mirror = [4, 3, 2, 1, 0, 7, 6, 5]
+    mirror = np.zeros(17, dtype=np.int64)
+    for k in range(8):
+        mirror[1 + k] = 1 + oct_mirror[k]
+        mirror[9 + k] = 9 + oct_mirror[k]
+    return centroids, mirror
 
 
-MAIN_STICK_CENTROIDS: np.ndarray = _build_main_stick_centroids()
+MAIN_STICK_CENTROIDS_V1, MAIN_STICK_MIRROR_MAP_V1 = _build_legacy_main_stick_centroids()
+MAIN_STICK_CENTROIDS: np.ndarray = MAIN_STICK_CENTROIDS_V1.copy()
+MAIN_STICK_MIRROR_MAP: np.ndarray = MAIN_STICK_MIRROR_MAP_V1.copy()
+
+
+def load_stick_clusters(cluster_path: Optional[Path] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """Load symmetric data-driven main stick centroids + mirror map (falls back to legacy 17-class)."""
+    if cluster_path is not None and cluster_path.is_file():
+        with open(cluster_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        centroids = np.asarray(data["centroids"], dtype=np.float32)
+        mirror_map = np.asarray(data["mirror_map"], dtype=np.int64)
+        return centroids, mirror_map
+    return MAIN_STICK_CENTROIDS_V1.copy(), MAIN_STICK_MIRROR_MAP_V1.copy()
+
 
 # 5 deterministic C-stick centroids: Neutral, Right, Up, Left, Down
 CSTICK_CENTROIDS: np.ndarray = np.array(
@@ -115,6 +137,8 @@ CSTICK_CENTROIDS: np.ndarray = np.array(
     ],
     dtype=np.float32,
 )
+# C-stick horizontal mirror map: 0->0, 1(Right)<->3(Left), 2(Up)->2, 4(Down)->4, 5(MASK)->5
+CSTICK_MIRROR_MAP: np.ndarray = np.array([0, 3, 2, 1, 4, 5], dtype=np.int64)
 
 # Slippi physical button bitmasks (pre-frame buttons_physical)
 BTN_Z = 0x0010
@@ -127,7 +151,16 @@ BTN_Y = 0x0800
 
 BUTTON_NAMES: Tuple[str, ...] = ("A", "B", "Jump", "Z", "Shield")
 
-CONT_DIM = 25
+CONT_DIM_V1 = 25
+CONT_DIM = 28
 SELF_ACTION_MAX = 399
 OPP_ACTION_MAX = 341
-TRIGGER_THRESHOLD = 0.3
+OPP_CHAR_MAX_VALID = 26
+OPP_CHAR_UNKNOWN = 27
+OPP_CHAR_VOCAB = 28
+NEUTRAL_STICK_RADIUS = 0.25
+TRIGGER_THRESHOLD = 0.85
+
+# Continuous feature slices affected by horizontal mirroring
+CONT_MIRROR_NEGATE_INDICES: Tuple[int, ...] = (0, 6, 7, 14, 20)
+CONT_MIRROR_FLIP_INDICES: Tuple[int, ...] = (10, 22)

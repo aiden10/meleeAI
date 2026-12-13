@@ -1,4 +1,4 @@
-"""Shared feature normalization and controller quantization/decoding."""
+"""Shared v2 feature normalization (28 cont + opp_char) and controller quantization/decoding."""
 
 from __future__ import annotations
 
@@ -16,9 +16,13 @@ from src.constants import (
     BTN_Z,
     BUTTON_NAMES,
     CONT_DIM,
+    CONT_DIM_V1,
     CSTICK_CENTROIDS,
-    MAIN_STICK_CENTROIDS,
+    MAIN_STICK_CENTROIDS_V1,
+    NEUTRAL_STICK_RADIUS,
     OPP_ACTION_MAX,
+    OPP_CHAR_MAX_VALID,
+    OPP_CHAR_UNKNOWN,
     SELF_ACTION_MAX,
     TRIGGER_THRESHOLD,
 )
@@ -32,10 +36,7 @@ def compute_finite_diff_velocities(
     y: np.ndarray,
     on_ground: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute finite-difference velocities uniformly for both .slp and live libmelee.
-
-    Includes a teleport guard (|delta| > 20.0 -> 0.0) for respawns/deaths and clips to [-15, 15].
-    """
+    """Compute finite-difference velocities uniformly for both .slp and live libmelee."""
     xf = np.asarray(x, dtype=np.float32)
     yf = np.asarray(y, dtype=np.float32)
     dx = np.zeros_like(xf, dtype=np.float32)
@@ -78,6 +79,12 @@ def _single_step_velocity(
     return dx, 0.0, dy
 
 
+def clamp_opp_char_ids(raw_ids: np.ndarray) -> np.ndarray:
+    arr = np.asarray(raw_ids, dtype=np.int64)
+    valid = (arr >= 0) & (arr <= OPP_CHAR_MAX_VALID)
+    return np.where(valid, arr, OPP_CHAR_UNKNOWN).astype(np.int8)
+
+
 def encode_frame_arrays(
     self_x: np.ndarray,
     self_y: np.ndarray,
@@ -109,29 +116,32 @@ def encode_frame_arrays(
     stage_idx: int,
     stage_edge_x: float,
     max_jumps: int = 2,
+    opp_jumps_left: Optional[np.ndarray] = None,
+    cont_dim: int = CONT_DIM,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Encode aligned per-frame arrays into normalized model inputs.
 
     Returns:
-        cont: (N, 25) float32
+        cont: (N, cont_dim) float32 (28 for v2, 25 for legacy v1)
         self_action: (N,) int16 clamped to [0, 399]
         opp_action: (N,) int16 clamped to [0, 341]
         stage_idx_arr: (N,) int8
     """
     n = len(self_x)
-    cont = np.empty((n, CONT_DIM), dtype=np.float32)
+    cont = np.empty((n, cont_dim), dtype=np.float32)
 
     sx = np.asarray(self_x, dtype=np.float32)
     sy = np.asarray(self_y, dtype=np.float32)
     ox = np.asarray(opp_x, dtype=np.float32)
     oy = np.asarray(opp_y, dtype=np.float32)
+    s_af = np.asarray(self_action_frame, dtype=np.float32)
 
     cont[:, 0] = sx / 100.0
     cont[:, 1] = sy / 100.0
     cont[:, 2] = np.asarray(self_percent, dtype=np.float32) / 100.0
     cont[:, 3] = np.asarray(self_stocks, dtype=np.float32) / 4.0
     cont[:, 4] = np.asarray(self_shield, dtype=np.float32) / 60.0
-    cont[:, 5] = np.clip(np.asarray(self_action_frame, dtype=np.float32), 0.0, 120.0) / 60.0
+    cont[:, 5] = np.clip(s_af, 0.0, 120.0) / 60.0
     cont[:, 6] = np.asarray(self_speed_air_x, dtype=np.float32) / 5.0
     cont[:, 7] = np.asarray(self_speed_ground_x, dtype=np.float32) / 5.0
     cont[:, 8] = np.asarray(self_speed_y, dtype=np.float32) / 5.0
@@ -156,6 +166,16 @@ def encode_frame_arrays(
     cont[:, 23] = np.asarray(opp_on_ground, dtype=np.float32)
     cont[:, 24] = np.asarray(opp_invuln, dtype=np.float32)
 
+    if cont_dim >= CONT_DIM:
+        o_jumps = (
+            np.asarray(opp_jumps_left, dtype=np.float32)
+            if opp_jumps_left is not None
+            else np.zeros(n, dtype=np.float32)
+        )
+        cont[:, 25] = np.clip(s_af, 0.0, 15.0) / 15.0
+        cont[:, 26] = np.clip(o_jumps, 0.0, 6.0) / 6.0
+        cont[:, 27] = (np.abs(ox) > float(stage_edge_x)).astype(np.float32)
+
     self_action = np.clip(np.asarray(self_state, dtype=np.int64), 0, SELF_ACTION_MAX).astype(np.int16)
     opp_action = np.clip(np.asarray(opp_state, dtype=np.int64), 0, OPP_ACTION_MAX).astype(np.int16)
     stage_idx_arr = np.full((n,), stage_idx, dtype=np.int8)
@@ -165,6 +185,12 @@ def encode_frame_arrays(
 def _get_action_value(player_state: object) -> int:
     action = getattr(player_state, "action", 0)
     return int(getattr(action, "value", action))
+
+
+def _get_char_value(player_state: object) -> int:
+    ch = getattr(player_state, "character", OPP_CHAR_UNKNOWN)
+    val = int(getattr(ch, "value", ch))
+    return val if 0 <= val <= OPP_CHAR_MAX_VALID else OPP_CHAR_UNKNOWN
 
 
 def get_player_xy(player_state: object) -> Tuple[float, float]:
@@ -184,7 +210,9 @@ def encode_libmelee_frame(
     fallback_stage_idx: int = 0,
     prev_self_pos: Optional[Tuple[float, float]] = None,
     prev_opp_pos: Optional[Tuple[float, float]] = None,
-) -> Tuple[np.ndarray, int, int, int]:
+    cont_dim: int = CONT_DIM_V1,
+    return_opp_char: bool = False,
+) -> Union[Tuple[np.ndarray, int, int, int], Tuple[np.ndarray, int, int, int, int]]:
     """Encode a single live libmelee GameState using exact finite-diff velocity parity."""
     me = gamestate.players[self_port]
     opp = gamestate.players[opp_port]
@@ -235,24 +263,44 @@ def encode_libmelee_frame(
         stage_idx=stage_idx,
         stage_edge_x=edge_x,
         max_jumps=max_jumps,
+        opp_jumps_left=np.array([opp.jumps_left], dtype=np.float32),
+        cont_dim=cont_dim,
     )
+    if return_opp_char:
+        return cont[0], int(self_act[0]), int(opp_act[0]), int(stage_arr[0]), _get_char_value(opp)
     return cont[0], int(self_act[0]), int(opp_act[0]), int(stage_arr[0])
 
 
-def quantize_main_stick(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """Quantize analog stick coordinates in [-1, 1] into 17 discrete clusters."""
+def quantize_main_stick(
+    x: np.ndarray,
+    y: np.ndarray,
+    centroids: Optional[np.ndarray] = None,
+    neutral_radius: float = NEUTRAL_STICK_RADIUS,
+) -> np.ndarray:
+    """Quantize analog stick coordinates in [-1, 1] by neutral deadzone + nearest Euclidean centroid."""
     xf = np.asarray(x, dtype=np.float32)
     yf = np.asarray(y, dtype=np.float32)
-    r = np.hypot(xf, yf)
-    angles_deg = np.degrees(np.arctan2(yf, xf))
-    octant = (np.floor(((angles_deg + 22.5) % 360.0) / 45.0).astype(np.int8)) % 8
+    orig_shape = xf.shape
+    xf_flat = xf.reshape(-1)
+    yf_flat = yf.reshape(-1)
 
-    out = np.zeros(xf.shape, dtype=np.int8)
-    mid_mask = (r >= 0.25) & (r < 0.75)
-    full_mask = r >= 0.75
-    out[mid_mask] = (1 + octant[mid_mask]).astype(np.int8)
-    out[full_mask] = (9 + octant[full_mask]).astype(np.int8)
-    return out
+    c_table = np.asarray(centroids if centroids is not None else MAIN_STICK_CENTROIDS_V1, dtype=np.float32)
+    non_neutral_c = c_table[1:]  # (K-1, 2)
+
+    out = np.zeros(xf_flat.shape[0], dtype=np.int8)
+    r = np.hypot(xf_flat, yf_flat)
+    active_idx = np.flatnonzero(r >= neutral_radius)
+    if active_idx.size > 0:
+        cx = non_neutral_c[:, 0][None, :]
+        cy = non_neutral_c[:, 1][None, :]
+        chunk = 50_000
+        for s in range(0, active_idx.size, chunk):
+            sub = active_idx[s : s + chunk]
+            dx = xf_flat[sub, None] - cx
+            dy = yf_flat[sub, None] - cy
+            nearest = np.argmin(dx * dx + dy * dy, axis=1).astype(np.int8) + 1
+            out[sub] = nearest
+    return out.reshape(orig_shape)
 
 
 def quantize_cstick(x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -273,9 +321,13 @@ def encode_buttons(
     buttons_physical: np.ndarray,
     trigger_l: np.ndarray,
     trigger_r: np.ndarray,
-    trigger_logical: Optional[np.ndarray] = None,
+    trigger_threshold: float = TRIGGER_THRESHOLD,
 ) -> np.ndarray:
-    """Encode Slippi pre-frame buttons + triggers into (N, 5) uint8 [A, B, Jump, Z, Shield]."""
+    """Encode Slippi pre-frame buttons + physical triggers into (N, 5) uint8 [A, B, Jump, Z, Shield].
+
+    Digital-only Shield rule (v2): L/R digital clicks or physical analog trigger > 0.85,
+    filtering out light-press L-cancels.
+    """
     phys = np.asarray(buttons_physical, dtype=np.uint32)
     tl = np.asarray(trigger_l, dtype=np.float32)
     tr = np.asarray(trigger_r, dtype=np.float32)
@@ -284,9 +336,7 @@ def encode_buttons(
     b = (phys & BTN_B) != 0
     jump = (phys & (BTN_X | BTN_Y)) != 0
     z = (phys & BTN_Z) != 0
-    shield = ((phys & (BTN_L | BTN_R)) != 0) | (tl > TRIGGER_THRESHOLD) | (tr > TRIGGER_THRESHOLD)
-    if trigger_logical is not None:
-        shield = shield | (np.asarray(trigger_logical, dtype=np.float32) > TRIGGER_THRESHOLD)
+    shield = ((phys & (BTN_L | BTN_R)) != 0) | (tl > trigger_threshold) | (tr > trigger_threshold)
 
     return np.stack([a, b, jump, z, shield], axis=-1).astype(np.uint8)
 
@@ -295,9 +345,11 @@ def decode_controller(
     main_cls: int,
     cstick_cls: int,
     buttons: Union[Sequence[int], Sequence[bool], np.ndarray],
+    main_centroids: Optional[np.ndarray] = None,
 ) -> Dict[str, object]:
     """Decode discrete controller predictions back to stick coordinates and button flags."""
-    mx, my = MAIN_STICK_CENTROIDS[int(main_cls)]
+    c_table = main_centroids if main_centroids is not None else MAIN_STICK_CENTROIDS_V1
+    mx, my = c_table[int(main_cls)]
     cx, cy = CSTICK_CENTROIDS[int(cstick_cls)]
     btn_flags = {name: bool(buttons[i]) for i, name in enumerate(BUTTON_NAMES)}
     return {

@@ -15,24 +15,39 @@ ingest:
   min_usable_frames: 1800
   reaction_delay_frames: 1
   val_chunk_size: 50
+  trigger_threshold: 0.85
 
 model:
   trunk: gru
+  cont_dim: 28
   context_frames: 8
-  seq_len: 64
+  seq_len: 128
+  hidden_dim: 256
+  gru_layers: 2
   dropout: 0.1
+  num_main_classes: 37
   self_action_vocab: 400
   self_action_emb_dim: 32
   opp_action_vocab: 342
   opp_action_emb_dim: 16
+  opp_char_vocab: 28
+  opp_char_emb_dim: 8
   stage_vocab: 5
   stage_emb_dim: 4
+  use_prev_action: true
+  prev_action_dropout: 0.4
+  prev_action_span_min: 4
+  prev_action_span_max: 16
+  autoregressive_head: true
+  stateful_bptt: true
 
 train:
   batch_size: 512
   gru_batch_size: 64
   full_train_batch_size: 128
-  full_train_epochs: 5
+  full_train_epochs: 6
+  burn_in_frames: 16
+  mirror_prob: 0.5
   epochs_per_batch: 2
   max_steps_per_batch: 300
   lr: 3.0e-4
@@ -72,7 +87,7 @@ eval_live:
   temperature: 0.6
   button_threshold: 0.50
   shield_threshold: 0.65
-  gru_window_mode: true
+  gru_window_mode: null
   max_match_frames: 29400
   menu_timeout_sec: 120.0
   gfx_backend: "Null"

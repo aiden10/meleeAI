@@ -22,7 +22,16 @@ import numpy as np
 import torch
 import yaml
 
-from src.constants import CHARACTER_INFO, STAGE_INFO, build_stage_maps
+from src.constants import (
+    BUTTON_NAMES,
+    CHARACTER_INFO,
+    CONT_DIM_V1,
+    CSTICK_CENTROIDS,
+    MAIN_STICK_CENTROIDS_V1,
+    OPP_CHAR_UNKNOWN,
+    STAGE_INFO,
+    build_stage_maps,
+)
 from src.encoding import decode_controller, encode_libmelee_frame, get_player_xy
 from src.model import build_model
 
@@ -106,13 +115,31 @@ class LiveBCAgent:
         self.char_info = CHARACTER_INFO[target_char]
         self.max_jumps = int(self.char_info["max_jumps"])  # type: ignore[arg-type]
         self.stage_maps = build_stage_maps(self.config["stages"])
-        self.context_frames = int(self.config["model"]["context_frames"])
-        self.seq_len = int(self.config["model"].get("seq_len", 64))
-        self.is_gru = str(self.config["model"].get("trunk", "mlp")).lower() == "gru"
+
+        mcfg = self.config["model"]
+        self.context_frames = int(mcfg["context_frames"])
+        self.seq_len = int(mcfg.get("seq_len", 64))
+        self.is_gru = str(mcfg.get("trunk", "mlp")).lower() == "gru"
+        self.cont_dim = int(mcfg.get("cont_dim", CONT_DIM_V1))
+        self.use_opp_char = int(mcfg.get("opp_char_vocab", 0)) > 0
+        self.use_prev_action = bool(mcfg.get("use_prev_action", False))
+        self.num_main_classes = int(mcfg.get("num_main_classes", len(MAIN_STICK_CENTROIDS_V1)))
+        self.prev_main_mask_id = self.num_main_classes
+        self.prev_cstick_mask_id = len(CSTICK_CENTROIDS)
+
+        if mcfg.get("stick_centroids") is not None:
+            self.stick_centroids = np.asarray(mcfg["stick_centroids"], dtype=np.float32)
+        else:
+            self.stick_centroids = MAIN_STICK_CENTROIDS_V1.copy()
+        if len(self.stick_centroids) != self.num_main_classes:
+            raise ValueError(
+                f"Checkpoint stick_centroids count ({len(self.stick_centroids)}) "
+                f"!= num_main_classes ({self.num_main_classes})"
+            )
 
         if gru_window_mode is None:
             # Default to sliding window for stateless v1 GRU checkpoints; carried hidden for stateful_bptt v2
-            self.gru_window_mode = bool(self.is_gru and not self.config["model"].get("stateful_bptt", False))
+            self.gru_window_mode = bool(self.is_gru and not mcfg.get("stateful_bptt", False))
         else:
             self.gru_window_mode = bool(gru_window_mode)
 
@@ -123,23 +150,29 @@ class LiveBCAgent:
         self.shield_threshold = float(shield_threshold)
 
         buf_len = self.seq_len if (self.is_gru and self.gru_window_mode) else self.context_frames
-        self.frame_buffer: Deque[Tuple[np.ndarray, int, int, int]] = deque(maxlen=buf_len)
+        self.frame_buffer: Deque[Dict[str, Any]] = deque(maxlen=buf_len)
         self.hidden: Optional[torch.Tensor] = None
         self.prev_self_pos: Optional[Tuple[float, float]] = None
         self.prev_opp_pos: Optional[Tuple[float, float]] = None
+        self.prev_main: int = self.prev_main_mask_id
+        self.prev_cstick: int = self.prev_cstick_mask_id
+        self.prev_buttons: np.ndarray = np.zeros(len(BUTTON_NAMES), dtype=np.float32)
 
     def reset(self) -> None:
         self.frame_buffer.clear()
         self.hidden = None
         self.prev_self_pos = None
         self.prev_opp_pos = None
+        self.prev_main = self.prev_main_mask_id
+        self.prev_cstick = self.prev_cstick_mask_id
+        self.prev_buttons = np.zeros(len(BUTTON_NAMES), dtype=np.float32)
 
     @torch.no_grad()
     def step(self, gamestate: Any, self_port: int, opp_port: int) -> Dict[str, object]:
         me = gamestate.players[self_port]
         opp = gamestate.players[opp_port]
 
-        frame_tuple = encode_libmelee_frame(
+        encoded_frame = encode_libmelee_frame(
             gamestate=gamestate,
             self_port=self_port,
             opp_port=opp_port,
@@ -148,67 +181,114 @@ class LiveBCAgent:
             fallback_stage_idx=0,
             prev_self_pos=self.prev_self_pos,
             prev_opp_pos=self.prev_opp_pos,
+            cont_dim=self.cont_dim,
+            return_opp_char=self.use_opp_char,
         )
         self.prev_self_pos = get_player_xy(me)
         self.prev_opp_pos = get_player_xy(opp)
 
+        if self.use_opp_char:
+            cont_f, self_act_f, opp_act_f, stage_f, opp_char_f = encoded_frame  # type: ignore[misc]
+        else:
+            cont_f, self_act_f, opp_act_f, stage_f = encoded_frame  # type: ignore[misc]
+            opp_char_f = OPP_CHAR_UNKNOWN
+
+        frame_entry: Dict[str, Any] = {
+            "cont": cont_f,
+            "self_action": int(self_act_f),
+            "opp_action": int(opp_act_f),
+            "stage_idx": int(stage_f),
+            "opp_char": int(opp_char_f),
+            "prev_main": int(self.prev_main),
+            "prev_cstick": int(self.prev_cstick),
+            "prev_buttons": self.prev_buttons.copy(),
+        }
+
         if self.is_gru and not self.gru_window_mode:
-            cont_t = torch.from_numpy(frame_tuple[0]).view(1, 1, -1).to(self.device)
-            self_act_t = torch.tensor([[frame_tuple[1]]], dtype=torch.long, device=self.device)
-            opp_act_t = torch.tensor([[frame_tuple[2]]], dtype=torch.long, device=self.device)
-            stage_t = torch.tensor([[frame_tuple[3]]], dtype=torch.long, device=self.device)
-            outputs, self.hidden = self.model(
+            cont_t = torch.from_numpy(frame_entry["cont"]).view(1, 1, -1).to(self.device)
+            self_act_t = torch.tensor([[frame_entry["self_action"]]], dtype=torch.long, device=self.device)
+            opp_act_t = torch.tensor([[frame_entry["opp_action"]]], dtype=torch.long, device=self.device)
+            stage_t = torch.tensor([[frame_entry["stage_idx"]]], dtype=torch.long, device=self.device)
+            opp_char_t = (
+                torch.tensor([[frame_entry["opp_char"]]], dtype=torch.long, device=self.device)
+                if self.use_opp_char
+                else None
+            )
+            prev_main_t = (
+                torch.tensor([[frame_entry["prev_main"]]], dtype=torch.long, device=self.device)
+                if self.use_prev_action
+                else None
+            )
+            prev_cstick_t = (
+                torch.tensor([[frame_entry["prev_cstick"]]], dtype=torch.long, device=self.device)
+                if self.use_prev_action
+                else None
+            )
+            prev_btn_t = (
+                torch.from_numpy(frame_entry["prev_buttons"]).view(1, 1, -1).to(self.device)
+                if self.use_prev_action
+                else None
+            )
+            feat, self.hidden = self.model.encode_and_trunk(
                 cont_t,
                 self_act_t,
                 opp_act_t,
                 stage_t,
+                opp_char=opp_char_t,
+                prev_main=prev_main_t,
+                prev_cstick=prev_cstick_t,
+                prev_buttons=prev_btn_t,
                 hx=self.hidden,
                 return_hidden=True,
                 return_seq=False,
             )
-        elif self.is_gru and self.gru_window_mode:
-            self.frame_buffer.append(frame_tuple)
+        else:
+            self.frame_buffer.append(frame_entry)
             frames_list = list(self.frame_buffer)
-            cont_np = np.stack([f[0] for f in frames_list], axis=0)
-            self_act_np = np.array([f[1] for f in frames_list], dtype=np.int64)
-            opp_act_np = np.array([f[2] for f in frames_list], dtype=np.int64)
-            stage_np = np.array([f[3] for f in frames_list], dtype=np.int64)
+            if not self.is_gru:
+                while len(frames_list) < self.context_frames:
+                    frames_list.insert(0, frames_list[0])
 
-            cont_t = torch.from_numpy(cont_np).unsqueeze(0).to(self.device)
-            self_act_t = torch.from_numpy(self_act_np).unsqueeze(0).to(self.device)
-            opp_act_t = torch.from_numpy(opp_act_np).unsqueeze(0).to(self.device)
-            stage_t = torch.from_numpy(stage_np).unsqueeze(0).to(self.device)
-            outputs = self.model(
+            cont_t = torch.from_numpy(np.stack([f["cont"] for f in frames_list], axis=0)).unsqueeze(0).to(self.device)
+            self_act_t = torch.tensor([[f["self_action"] for f in frames_list]], dtype=torch.long, device=self.device)
+            opp_act_t = torch.tensor([[f["opp_action"] for f in frames_list]], dtype=torch.long, device=self.device)
+            stage_t = torch.tensor([[f["stage_idx"] for f in frames_list]], dtype=torch.long, device=self.device)
+            opp_char_t = (
+                torch.tensor([[f["opp_char"] for f in frames_list]], dtype=torch.long, device=self.device)
+                if self.use_opp_char
+                else None
+            )
+            prev_main_t = (
+                torch.tensor([[f["prev_main"] for f in frames_list]], dtype=torch.long, device=self.device)
+                if self.use_prev_action
+                else None
+            )
+            prev_cstick_t = (
+                torch.tensor([[f["prev_cstick"] for f in frames_list]], dtype=torch.long, device=self.device)
+                if self.use_prev_action
+                else None
+            )
+            prev_btn_t = (
+                torch.from_numpy(np.stack([f["prev_buttons"] for f in frames_list], axis=0)).unsqueeze(0).to(self.device)
+                if self.use_prev_action
+                else None
+            )
+            feat = self.model.encode_and_trunk(
                 cont_t,
                 self_act_t,
                 opp_act_t,
                 stage_t,
+                opp_char=opp_char_t,
+                prev_main=prev_main_t,
+                prev_cstick=prev_cstick_t,
+                prev_buttons=prev_btn_t,
                 hx=None,
                 return_hidden=False,
                 return_seq=False,
             )
-        else:
-            self.frame_buffer.append(frame_tuple)
-            frames_list = list(self.frame_buffer)
-            while len(frames_list) < self.context_frames:
-                frames_list.insert(0, frames_list[0])
 
-            cont_np = np.stack([f[0] for f in frames_list], axis=0)
-            self_act_np = np.array([f[1] for f in frames_list], dtype=np.int64)
-            opp_act_np = np.array([f[2] for f in frames_list], dtype=np.int64)
-            stage_np = np.array([f[3] for f in frames_list], dtype=np.int64)
-
-            cont_t = torch.from_numpy(cont_np).unsqueeze(0).to(self.device)
-            self_act_t = torch.from_numpy(self_act_np).unsqueeze(0).to(self.device)
-            opp_act_t = torch.from_numpy(opp_act_np).unsqueeze(0).to(self.device)
-            stage_t = torch.from_numpy(stage_np).unsqueeze(0).to(self.device)
-            outputs = self.model(cont_t, self_act_t, opp_act_t, stage_t)
-
-        main_logits = outputs["main_logits"][0]
-        cstick_logits = outputs["cstick_logits"][0]
-        button_logits = outputs["button_logits"][0]
-
-        # Deterministic button thresholding eliminates 60 FPS Bernoulli jitter
+        # Autoregressive step 1: predict and deterministically threshold buttons first
+        button_logits = self.model.head.predict_buttons(feat)[0]
         btn_probs = torch.sigmoid(button_logits)
         thresholds = torch.tensor(
             [
@@ -221,7 +301,13 @@ class LiveBCAgent:
             device=btn_probs.device,
             dtype=btn_probs.dtype,
         )
-        btn_vec = (btn_probs >= thresholds).to(torch.int64).cpu().numpy()
+        btn_cond = (btn_probs >= thresholds).to(dtype=feat.dtype)
+        btn_vec = btn_cond.to(torch.int64).cpu().numpy()
+
+        # Autoregressive step 2: condition stick heads on chosen buttons
+        main_logits_b, cstick_logits_b = self.model.head.predict_sticks(feat, btn_cond=btn_cond.unsqueeze(0))
+        main_logits = main_logits_b[0]
+        cstick_logits = cstick_logits_b[0]
 
         if self.sample:
             main_probs = torch.softmax(main_logits / self.temperature, dim=-1)
@@ -235,7 +321,11 @@ class LiveBCAgent:
             main_cls = int(main_logits.argmax(dim=-1).item())
             cstick_cls = int(cstick_logits.argmax(dim=-1).item())
 
-        return decode_controller(main_cls, cstick_cls, btn_vec)
+        self.prev_main = main_cls
+        self.prev_cstick = cstick_cls
+        self.prev_buttons = btn_vec.astype(np.float32)
+
+        return decode_controller(main_cls, cstick_cls, btn_vec, main_centroids=self.stick_centroids)
 
 
 def apply_action_to_controller(controller: Any, decoded: Dict[str, object]) -> None:
@@ -314,6 +404,7 @@ def run_dry_run(
 
     for frame_idx in range(30):
         me_player = SimpleNamespace(
+            character=melee.Character.GANONDORF,
             position=SimpleNamespace(
                 x=float(-20.0 + frame_idx * 1.2),
                 y=float(0.0 if frame_idx < 15 else (frame_idx - 15) * 1.5),
@@ -333,6 +424,7 @@ def run_dry_run(
             action=SimpleNamespace(value=14 if frame_idx < 15 else 25),
         )
         opp_player = SimpleNamespace(
+            character=melee.Character.MARTH,
             position=SimpleNamespace(x=float(30.0 - frame_idx * 0.8), y=0.0),
             percent=40.0,
             stock=4,
@@ -359,7 +451,9 @@ def run_dry_run(
     assert ctrl.flushes == 30
     assert len(ctrl.main_history) == 30 and len(ctrl.c_history) == 30
     print(
-        f"Dry-run PASSED (30 frames, gru_window_mode={agent.gru_window_mode}): "
+        f"Dry-run PASSED (30 frames, cont_dim={agent.cont_dim}, main_classes={agent.num_main_classes}, "
+        f"prev_action={agent.use_prev_action}, ar_head={agent.model.head.autoregressive}, "
+        f"gru_window_mode={agent.gru_window_mode}): "
         f"sample_main={ctrl.main_history[0]}, last_main={ctrl.main_history[-1]}, "
         f"last_c={ctrl.c_history[-1]}, last_buttons={ctrl.buttons_history[-1]}"
     )
