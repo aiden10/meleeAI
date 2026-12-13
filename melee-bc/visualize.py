@@ -159,6 +159,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .nav button:hover { color: var(--ink); }
   .nav button.active { color: var(--ink); border-bottom-color: var(--signal); }
 
+  /* Compact plain summary list — no cards or boxes */
+  .summary-list {
+    list-style: none;
+    margin: 0 0 32px;
+    padding: 0;
+    max-width: 560px;
+  }
+  .summary-list li {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--rule);
+    font-size: 13px;
+  }
+  .summary-list .lbl { color: var(--ink-2); }
+  .summary-list .val-wrap { display: flex; align-items: baseline; gap: 10px; }
+  .summary-list .val { font-weight: 600; color: var(--ink); }
+  .summary-list .val.signal { color: var(--signal); }
+  .summary-list .ctx { font-size: 12px; color: var(--ink-3); }
+
   /* Open whitespace layout — zero cards */
   .view { display: none; }
   .view.active { display: block; }
@@ -245,6 +267,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button onclick="setView('bench', this)">CPU Benchmarks</button>
     <button onclick="setView('rl', this)">Reinforcement Learning</button>
   </nav>
+
+  <ul class="summary-list" id="summary-list"></ul>
 
   <section id="view-bc" class="view active">
     <div class="row">
@@ -437,6 +461,45 @@ function drawHorizBars(elId, rows, pairSpecs) {
 
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${svg}</svg>`;
 }
+
+// --- Summary list ---
+(function buildSummaryList() {
+  let bestLoss = null, bestLossMeta = "";
+  let bestF1 = null, bestF1Meta = "";
+  DATA.full_runs.forEach(r => {
+    r.rows.forEach(x => {
+      if (x.val_loss_total != null && (bestLoss === null || x.val_loss_total < bestLoss)) {
+        bestLoss = x.val_loss_total; bestLossMeta = `${r.label}, epoch ${x.epoch}`;
+      }
+      if (x.val_button_macro_f1 != null && (bestF1 === null || x.val_button_macro_f1 > bestF1)) {
+        bestF1 = x.val_button_macro_f1; bestF1Meta = `${r.label}, epoch ${x.epoch}`;
+      }
+    });
+  });
+
+  let bestDmg = null, bestDmgMeta = "", bestStocks = null, bestStocksMeta = "";
+  DATA.benchmarks.forEach(b => {
+    const s = b.summary;
+    if (s.damage_dealt != null && (bestDmg === null || s.damage_dealt > bestDmg)) {
+      bestDmg = s.damage_dealt; bestDmgMeta = `${b.phase} (${b.mode})`;
+    }
+    if (s.stocks_taken != null && (bestStocks === null || s.stocks_taken > bestStocks)) {
+      bestStocks = s.stocks_taken; bestStocksMeta = `${b.phase} (${b.mode})`;
+    }
+  });
+
+  const rlLast = DATA.rl.length ? DATA.rl[DATA.rl.length - 1] : null;
+  const items = [
+    { lbl: "Lowest validation loss", val: bestLoss != null ? bestLoss.toFixed(4) : "—", ctx: bestLossMeta, cls: "signal" },
+    { lbl: "Peak button macro F1", val: bestF1 != null ? (bestF1 * 100).toFixed(1) + "%" : "—", ctx: bestF1Meta },
+    { lbl: "Best avg damage vs. CPU", val: bestDmg != null ? bestDmg.toFixed(1) : "—", ctx: bestDmgMeta },
+    { lbl: "Best avg stocks vs. CPU", val: bestStocks != null ? bestStocks.toFixed(2) : "—", ctx: bestStocksMeta },
+    { lbl: "Reinforcement learning", val: rlLast ? `Step ${rlLast.step ?? rlLast.episode ?? DATA.rl.length}` : "Not started", ctx: rlLast ? `win rate ${((rlLast.win_rate || 0)*100).toFixed(0)}%` : "awaiting state/rl_metrics.csv" },
+  ];
+  document.getElementById("summary-list").innerHTML = items.map(it =>
+    `<li><span class="lbl">${it.lbl}</span><span class="val-wrap"><span class="val ${it.cls || ""}">${it.val}</span><span class="ctx">${it.ctx}</span></span></li>`
+  ).join("");
+})();
 
 // --- Behavioral Cloning ---
 (function buildBC() {
