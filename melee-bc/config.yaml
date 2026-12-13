@@ -44,9 +44,15 @@ train:
 
 eval_live:
   enabled: true
-  eval_every_n_batches: 5
+  backend: "wsl_exiai"
+  eval_every_n_batches: 1
   iso_path: "C:\\Users\\aiden\\Documents\\Games\\Super Smash Bros. Melee (USA) (En,Ja) (Rev 2).ciso"
   dolphin_path: "C:\\Users\\aiden\\AppData\\Roaming\\Slippi Launcher\\netplay"
+  wsl_distro: "Ubuntu"
+  wsl_python: "~/melee-bc-venv/bin/python"
+  wsl_dolphin_path: "~/slippi-exiai/squashfs-root/AppRun"
+  use_exi_inputs: true
+  enable_ffw: true
   port: 1
   opponent_port: 2
   cpu_level: 3
@@ -56,8 +62,8 @@ eval_live:
   temperature: 0.8
   max_match_frames: 29400
   menu_timeout_sec: 120.0
-  gfx_backend: ""
-  emulation_speed: 1.0
+  gfx_backend: "Null"
+  emulation_speed: 0.0
   blocking_input: false
 
 paths:

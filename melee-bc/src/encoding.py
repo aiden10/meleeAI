@@ -167,6 +167,14 @@ def _get_action_value(player_state: object) -> int:
     return int(getattr(action, "value", action))
 
 
+def get_player_xy(player_state: object) -> Tuple[float, float]:
+    """Read (x, y) across both libmelee <=0.40 (.x/.y) and >=0.45 (.position.x/.position.y)."""
+    pos = getattr(player_state, "position", None)
+    if pos is not None:
+        return float(pos.x), float(pos.y)
+    return float(getattr(player_state, "x")), float(getattr(player_state, "y"))
+
+
 def encode_libmelee_frame(
     gamestate: object,
     self_port: int,
@@ -180,6 +188,8 @@ def encode_libmelee_frame(
     """Encode a single live libmelee GameState using exact finite-diff velocity parity."""
     me = gamestate.players[self_port]
     opp = gamestate.players[opp_port]
+    me_x, me_y = get_player_xy(me)
+    opp_x, opp_y = get_player_xy(opp)
 
     stage_obj = getattr(gamestate, "stage", None)
     stage_val = int(getattr(stage_obj, "value", stage_obj)) if stage_obj is not None else -1
@@ -191,12 +201,12 @@ def encode_libmelee_frame(
     me_invuln = 1.0 if (getattr(me, "invulnerable", False) or getattr(me, "invulnerability_left", 0) > 0) else 0.0
     opp_invuln = 1.0 if (getattr(opp, "invulnerable", False) or getattr(opp, "invulnerability_left", 0) > 0) else 0.0
 
-    me_air_vx, me_gnd_vx, me_vy = _single_step_velocity(me.x, me.y, prev_self_pos, bool(me.on_ground))
-    opp_air_vx, opp_gnd_vx, opp_vy = _single_step_velocity(opp.x, opp.y, prev_opp_pos, bool(opp.on_ground))
+    me_air_vx, me_gnd_vx, me_vy = _single_step_velocity(me_x, me_y, prev_self_pos, bool(me.on_ground))
+    opp_air_vx, opp_gnd_vx, opp_vy = _single_step_velocity(opp_x, opp_y, prev_opp_pos, bool(opp.on_ground))
 
     cont, self_act, opp_act, stage_arr = encode_frame_arrays(
-        self_x=np.array([me.x], dtype=np.float32),
-        self_y=np.array([me.y], dtype=np.float32),
+        self_x=np.array([me_x], dtype=np.float32),
+        self_y=np.array([me_y], dtype=np.float32),
         self_percent=np.array([me.percent], dtype=np.float32),
         self_stocks=np.array([me.stock], dtype=np.float32),
         self_shield=np.array([me.shield_strength], dtype=np.float32),
@@ -209,8 +219,8 @@ def encode_libmelee_frame(
         self_on_ground=np.array([1.0 if me.on_ground else 0.0], dtype=np.float32),
         self_invuln=np.array([me_invuln], dtype=np.float32),
         self_state=np.array([_get_action_value(me)], dtype=np.int64),
-        opp_x=np.array([opp.x], dtype=np.float32),
-        opp_y=np.array([opp.y], dtype=np.float32),
+        opp_x=np.array([opp_x], dtype=np.float32),
+        opp_y=np.array([opp_y], dtype=np.float32),
         opp_percent=np.array([opp.percent], dtype=np.float32),
         opp_stocks=np.array([opp.stock], dtype=np.float32),
         opp_shield=np.array([opp.shield_strength], dtype=np.float32),

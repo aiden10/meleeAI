@@ -300,9 +300,17 @@ def run_pipeline(
                 temperature=float(eval_live_cfg.get("temperature", 0.8)),
                 max_match_frames=int(eval_live_cfg.get("max_match_frames", 29400)),
                 menu_timeout_sec=float(eval_live_cfg.get("menu_timeout_sec", 120.0)),
-                gfx_backend=str(eval_live_cfg.get("gfx_backend", "")),
-                emulation_speed=float(eval_live_cfg.get("emulation_speed", 1.0)),
+                gfx_backend=str(eval_live_cfg.get("gfx_backend", "Null")),
+                emulation_speed=float(eval_live_cfg.get("emulation_speed", 0.0)),
                 blocking_input=bool(eval_live_cfg.get("blocking_input", False)),
+                use_exi_inputs=bool(eval_live_cfg.get("use_exi_inputs", True)),
+                enable_ffw=bool(eval_live_cfg.get("enable_ffw", True)),
+                backend=str(eval_live_cfg.get("backend", "wsl_exiai")),
+                wsl_distro=str(eval_live_cfg.get("wsl_distro", "Ubuntu")),
+                wsl_python=str(eval_live_cfg.get("wsl_python", "~/melee-bc-venv/bin/python")),
+                wsl_dolphin_path=str(
+                    eval_live_cfg.get("wsl_dolphin_path", "~/slippi-exiai/squashfs-root/AppRun")
+                ),
             )
         else:
             cpu_metrics = {
@@ -325,9 +333,12 @@ def run_pipeline(
         _append_metrics_row(metrics_csv, row)
         atomic_write_json(progress_path, progress)
 
+        speed_tag = (
+            f", {cpu_metrics['effective_speed_x']}x" if cpu_metrics.get("effective_speed_x") else ""
+        )
         cpu_summary = (
             f"{cpu_metrics['cpu_stocks_taken']}-{cpu_metrics['cpu_stocks_lost']} "
-            f"({cpu_metrics['cpu_eval_status']}, {cpu_metrics['cpu_match_frames']}f)"
+            f"({cpu_metrics['cpu_eval_status']}, {cpu_metrics['cpu_match_frames']}f{speed_tag})"
             if should_eval_cpu
             else "skipped"
         )

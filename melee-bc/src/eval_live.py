@@ -1,10 +1,15 @@
-"""Live Dolphin / libmelee inference bridge, single-match CPU evaluator, and dry-run test."""
+"""Live Dolphin / libmelee inference bridge, WSL2 ExiAI fast-forward CPU evaluator, and dry-run test."""
 
 from __future__ import annotations
 
 import argparse
 import configparser
+import inspect
 import json
+import os
+import re
+import shlex
+import subprocess
 import time
 from collections import deque
 from pathlib import Path
@@ -14,10 +19,56 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import melee
 import numpy as np
 import torch
+import yaml
 
 from src.constants import CHARACTER_INFO, STAGE_INFO, build_stage_maps
-from src.encoding import decode_controller, encode_libmelee_frame
+from src.encoding import decode_controller, encode_libmelee_frame, get_player_xy
 from src.model import build_model
+
+
+def _win_to_wsl_path(path_str: str) -> str:
+    """Convert a Windows path (e.g. C:\\foo\\bar) to a WSL mount path (/mnt/c/foo/bar)."""
+    s = str(path_str).strip()
+    if s.startswith("/") or s.startswith("~"):
+        return s
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/")
+        return f"/mnt/{drive}/{rest}"
+    return s.replace("\\", "/")
+
+
+def _menu_helper_is_instance_method() -> bool:
+    params = list(inspect.signature(melee.MenuHelper.menu_helper_simple).parameters.keys())
+    return bool(params) and params[0] == "self"
+
+
+def _call_menu_helper(
+    helper: Any,
+    gamestate: Any,
+    controller: Any,
+    character_selected: Any,
+    stage_selected: Any,
+    cpu_level: int = 0,
+    costume: int = 0,
+    autostart: bool = False,
+) -> None:
+    kwargs = dict(
+        gamestate=gamestate,
+        controller=controller,
+        character_selected=character_selected,
+        stage_selected=stage_selected,
+        connect_code="" if helper is None else None,
+        cpu_level=cpu_level,
+        costume=costume,
+        autostart=autostart,
+        swag=False,
+    )
+    if helper is not None:
+        helper.menu_helper_simple(**kwargs)
+    else:
+        melee.MenuHelper.menu_helper_simple(**kwargs)
 
 
 class LiveBCAgent:
@@ -74,8 +125,8 @@ class LiveBCAgent:
             prev_self_pos=self.prev_self_pos,
             prev_opp_pos=self.prev_opp_pos,
         )
-        self.prev_self_pos = (float(me.x), float(me.y))
-        self.prev_opp_pos = (float(opp.x), float(opp.y))
+        self.prev_self_pos = get_player_xy(me)
+        self.prev_opp_pos = get_player_xy(opp)
 
         if self.is_gru:
             cont_t = torch.from_numpy(frame_tuple[0]).view(1, 1, -1).to(self.device)
@@ -187,8 +238,10 @@ def run_dry_run(checkpoint_path: Path, sample: bool = False, temperature: float 
 
     for frame_idx in range(30):
         me_player = SimpleNamespace(
-            x=float(-20.0 + frame_idx * 1.2),
-            y=float(0.0 if frame_idx < 15 else (frame_idx - 15) * 1.5),
+            position=SimpleNamespace(
+                x=float(-20.0 + frame_idx * 1.2),
+                y=float(0.0 if frame_idx < 15 else (frame_idx - 15) * 1.5),
+            ),
             percent=25.0 + frame_idx * 0.5,
             stock=4,
             shield_strength=60.0,
@@ -204,8 +257,7 @@ def run_dry_run(checkpoint_path: Path, sample: bool = False, temperature: float 
             action=SimpleNamespace(value=14 if frame_idx < 15 else 25),
         )
         opp_player = SimpleNamespace(
-            x=float(30.0 - frame_idx * 0.8),
-            y=0.0,
+            position=SimpleNamespace(x=float(30.0 - frame_idx * 0.8), y=0.0),
             percent=40.0,
             stock=4,
             shield_strength=60.0,
@@ -246,7 +298,7 @@ def _resolve_enum_by_name(enum_cls: Any, name: str) -> Any:
 
 
 def _patch_dolphin_speed_configs(dolphin_config_dir: Path, emulation_speed: float) -> None:
-    """Configure Dolphin.ini EmulationSpeed and GFX.ini VSync for fast-forward evaluation."""
+    """Configure Dolphin.ini EmulationSpeed and GFX.ini VSync for legacy Dolphin builds."""
     dolphin_config_dir.mkdir(parents=True, exist_ok=True)
 
     dolphin_ini = dolphin_config_dir / "Dolphin.ini"
@@ -270,6 +322,99 @@ def _patch_dolphin_speed_configs(dolphin_config_dir: Path, emulation_speed: floa
         gfx_cp.write(f)
 
 
+def _evaluate_vs_cpu_via_wsl(
+    checkpoint_path: Path,
+    iso_path: str,
+    wsl_distro: str,
+    wsl_python: str,
+    wsl_dolphin_path: str,
+    port: int,
+    opponent_port: int,
+    cpu_level: int,
+    opponent_char: str,
+    stage: str,
+    sample: bool,
+    temperature: float,
+    max_match_frames: int,
+    menu_timeout_sec: float,
+    emulation_speed: float,
+    use_exi_inputs: bool,
+    enable_ffw: bool,
+) -> Dict[str, Any]:
+    """Dispatch single-match CPU evaluation to WSL2 running vladfi1 ExiAI Dolphin."""
+    project_root_wsl = _win_to_wsl_path(str(Path(__file__).resolve().parent.parent))
+    ckpt_wsl = _win_to_wsl_path(str(checkpoint_path.resolve()))
+    iso_wsl = _win_to_wsl_path(iso_path)
+
+    py_args = [
+        "-u",
+        "-m",
+        "src.eval_live",
+        "--backend",
+        "local",
+        "--checkpoint",
+        ckpt_wsl,
+        "--iso-path",
+        iso_wsl,
+        "--dolphin-path",
+        wsl_dolphin_path,
+        "--port",
+        str(port),
+        "--opponent-port",
+        str(opponent_port),
+        "--cpu-level",
+        str(cpu_level),
+        "--opponent-char",
+        opponent_char,
+        "--stage",
+        stage,
+        "--temperature",
+        str(temperature),
+        "--max-match-frames",
+        str(max_match_frames),
+        "--menu-timeout-sec",
+        str(menu_timeout_sec),
+        "--gfx-backend",
+        "Null",
+        "--emulation-speed",
+        str(emulation_speed),
+        "--single-match",
+    ]
+    if sample:
+        py_args.append("--sample")
+    if use_exi_inputs:
+        py_args.append("--use-exi-inputs")
+    if enable_ffw:
+        py_args.append("--enable-ffw")
+
+    quoted_args = " ".join(shlex.quote(a) for a in py_args)
+    # Expand ~ inside WSL shell for python path (keep args quoted; expand ~ inside python for dolphin path)
+    bash_cmd = f"cd {shlex.quote(project_root_wsl)} && {wsl_python} {quoted_args}"
+    proc = subprocess.run(
+        ["wsl", "-d", wsl_distro, "--", "bash", "-lc", bash_cmd],
+        capture_output=True,
+        text=True,
+    )
+
+    for line in reversed(proc.stdout.splitlines()):
+        marker = "Single match result:"
+        if marker in line:
+            payload = line.split(marker, 1)[1].strip()
+            return json.loads(payload)
+
+    err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+    print(f"WSL ExiAI eval error (rc={proc.returncode}): {' | '.join(err_tail)}")
+    return {
+        "cpu_stocks_taken": 0,
+        "cpu_stocks_lost": 0,
+        "cpu_match_won": 0,
+        "cpu_match_frames": 0,
+        "cpu_eval_status": f"wsl_error_rc{proc.returncode}",
+        "elapsed_sec": 0.0,
+        "effective_speed_x": 0.0,
+    }
+
+
 def evaluate_vs_cpu(
     checkpoint_path: Path,
     iso_path: str,
@@ -285,25 +430,74 @@ def evaluate_vs_cpu(
     menu_timeout_sec: float = 120.0,
     gfx_backend: str = "Null",
     emulation_speed: float = 0.0,
-    blocking_input: bool = True,
+    blocking_input: bool = False,
+    use_exi_inputs: bool = False,
+    enable_ffw: bool = False,
+    backend: str = "local",
+    wsl_distro: str = "Ubuntu",
+    wsl_python: str = "~/melee-bc-venv/bin/python",
+    wsl_dolphin_path: str = "~/slippi-exiai/squashfs-root/AppRun",
 ) -> Dict[str, Any]:
-    """Launch Dolphin, play one full 4-stock match vs CPU, and return stock counts."""
+    """Launch Dolphin (locally or via WSL2 ExiAI), play one 4-stock match vs CPU, and return stats."""
+    if os.name == "nt" and backend == "wsl_exiai":
+        return _evaluate_vs_cpu_via_wsl(
+            checkpoint_path=checkpoint_path,
+            iso_path=iso_path,
+            wsl_distro=wsl_distro,
+            wsl_python=wsl_python,
+            wsl_dolphin_path=wsl_dolphin_path,
+            port=port,
+            opponent_port=opponent_port,
+            cpu_level=cpu_level,
+            opponent_char=opponent_char,
+            stage=stage,
+            sample=sample,
+            temperature=temperature,
+            max_match_frames=max_match_frames,
+            menu_timeout_sec=menu_timeout_sec,
+            emulation_speed=emulation_speed,
+            use_exi_inputs=use_exi_inputs,
+            enable_ffw=enable_ffw,
+        )
+
     agent = LiveBCAgent(checkpoint_path=checkpoint_path, sample=sample, temperature=temperature)
     self_char = getattr(melee.Character, str(agent.char_info["libmelee_name"]))
     opp_char = _resolve_enum_by_name(melee.Character, opponent_char)
     stage_enum = _resolve_enum_by_name(melee.Stage, stage)
 
-    console = melee.Console(
-        path=str(dolphin_path),
-        fullscreen=False,
-        disable_audio=True,
-        save_replays=False,
-        gfx_backend=gfx_backend,
-        blocking_input=blocking_input,
-    )
-    _patch_dolphin_speed_configs(Path(console._get_dolphin_config_path()), emulation_speed)
+    resolved_dolphin = str(Path(dolphin_path).expanduser())
+    init_params = inspect.signature(melee.Console.__init__).parameters
+    console_kwargs: Dict[str, Any] = {
+        "path": resolved_dolphin,
+        "fullscreen": False,
+        "disable_audio": True,
+        "save_replays": False,
+        "gfx_backend": gfx_backend,
+        "blocking_input": blocking_input,
+        "tmp_home_directory": True,
+    }
+    using_exi = bool(use_exi_inputs and "use_exi_inputs" in init_params)
+    if using_exi:
+        console_kwargs["gfx_backend"] = "Null"
+        console_kwargs["copy_home_directory"] = False
+        console_kwargs["use_exi_inputs"] = True
+        if "enable_ffw" in init_params:
+            console_kwargs["enable_ffw"] = bool(enable_ffw)
+        if "emulation_speed" in init_params:
+            console_kwargs["emulation_speed"] = float(emulation_speed)
+    elif "emulation_speed" in init_params:
+        console_kwargs["emulation_speed"] = float(emulation_speed)
+
+    console = melee.Console(**console_kwargs)
+    if not using_exi:
+        _patch_dolphin_speed_configs(Path(console._get_dolphin_config_path()), emulation_speed)
+
     controller_self = melee.Controller(console=console, port=port)
     controller_opp = melee.Controller(console=console, port=opponent_port)
+
+    use_instance_mh = _menu_helper_is_instance_method()
+    mh_self = melee.MenuHelper() if use_instance_mh else None
+    mh_opp = melee.MenuHelper() if use_instance_mh else None
 
     in_match = False
     last_self_stocks = 4
@@ -313,7 +507,12 @@ def evaluate_vs_cpu(
     match_start_wall: Optional[float] = None
 
     try:
-        console.run(iso_path=str(iso_path))
+        run_params = inspect.signature(console.run).parameters
+        run_kwargs: Dict[str, Any] = {"iso_path": str(iso_path)}
+        if "platform" in run_params and console_kwargs.get("gfx_backend") == "Null":
+            run_kwargs["platform"] = "headless"
+        console.run(**run_kwargs)
+
         if not console.connect():
             return {
                 "cpu_stocks_taken": 0,
@@ -366,7 +565,8 @@ def evaluate_vs_cpu(
 
                     decoded = agent.step(gamestate, self_port=port, opp_port=opponent_port)
                     apply_action_to_controller(controller_self, decoded)
-                    controller_opp.flush()
+                    if blocking_input or using_exi:
+                        controller_opp.flush()
                     match_frames += 1
 
                     if last_self_stocks <= 0 or last_opp_stocks <= 0 or match_frames >= max_match_frames:
@@ -374,7 +574,8 @@ def evaluate_vs_cpu(
                 else:
                     controller_self.release_all()
                     controller_self.flush()
-                    controller_opp.flush()
+                    if blocking_input or using_exi:
+                        controller_opp.flush()
             else:
                 if in_match:
                     break
@@ -389,27 +590,25 @@ def evaluate_vs_cpu(
                         "effective_speed_x": 0.0,
                     }
 
-                melee.MenuHelper.menu_helper_simple(
+                _call_menu_helper(
+                    mh_self,
                     gamestate,
                     controller_self,
                     self_char,
                     stage_enum,
-                    connect_code="",
                     cpu_level=0,
                     costume=0,
                     autostart=True,
-                    swag=False,
                 )
-                melee.MenuHelper.menu_helper_simple(
+                _call_menu_helper(
+                    mh_opp,
                     gamestate,
                     controller_opp,
                     opp_char,
                     stage_enum,
-                    connect_code="",
                     cpu_level=cpu_level,
                     costume=1,
                     autostart=False,
-                    swag=False,
                 )
                 controller_self.flush()
                 controller_opp.flush()
@@ -443,9 +642,13 @@ def run_live(args: argparse.Namespace) -> None:
     opp_char = _resolve_enum_by_name(melee.Character, args.opponent_char)
     stage_enum = _resolve_enum_by_name(melee.Stage, args.stage)
 
-    console = melee.Console(path=args.dolphin_path)
+    console = melee.Console(path=str(Path(args.dolphin_path).expanduser()))
     controller_self = melee.Controller(console=console, port=args.port)
     controller_opp = melee.Controller(console=console, port=args.opponent_port)
+
+    use_instance_mh = _menu_helper_is_instance_method()
+    mh_self = melee.MenuHelper() if use_instance_mh else None
+    mh_opp = melee.MenuHelper() if use_instance_mh else None
 
     if args.iso_path:
         console.run(iso_path=args.iso_path)
@@ -481,26 +684,25 @@ def run_live(args: argparse.Namespace) -> None:
                     agent.reset()
                     in_match = False
 
-                melee.MenuHelper.menu_helper_simple(
+                _call_menu_helper(
+                    mh_self,
                     gamestate,
                     controller_self,
                     self_char,
                     stage_enum,
-                    connect_code="",
+                    cpu_level=0,
                     costume=0,
                     autostart=True,
-                    swag=False,
                 )
-                melee.MenuHelper.menu_helper_simple(
+                _call_menu_helper(
+                    mh_opp,
                     gamestate,
                     controller_opp,
                     opp_char,
                     stage_enum,
-                    connect_code="",
                     cpu_level=args.cpu_level,
                     costume=1,
                     autostart=False,
-                    swag=False,
                 )
                 controller_self.flush()
                 controller_opp.flush()
@@ -513,32 +715,74 @@ def run_live(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live Dolphin inference bridge for Melee BC.")
+    parser.add_argument("--config", type=Path, default=None, help="Optional config.yaml to load eval_live defaults.")
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/best.pt"))
-    parser.add_argument(
-        "--dolphin-path",
-        type=str,
-        default=r"C:\Users\aiden\AppData\Roaming\Slippi Launcher\netplay",
-    )
+    parser.add_argument("--dolphin-path", type=str, default=None)
     parser.add_argument("--iso-path", type=str, default=None)
-    parser.add_argument("--port", type=int, default=1)
-    parser.add_argument("--opponent-port", type=int, default=2)
-    parser.add_argument("--cpu-level", type=int, default=3)
-    parser.add_argument("--opponent-char", type=str, default="MARTH")
-    parser.add_argument("--stage", type=str, default="BATTLEFIELD")
-    parser.add_argument("--sample", action="store_true")
-    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--opponent-port", type=int, default=None)
+    parser.add_argument("--cpu-level", type=int, default=None)
+    parser.add_argument("--opponent-char", type=str, default=None)
+    parser.add_argument("--stage", type=str, default=None)
+    parser.add_argument("--sample", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--max-match-frames", type=int, default=None)
+    parser.add_argument("--menu-timeout-sec", type=float, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--single-match", action="store_true")
-    parser.add_argument("--gfx-backend", type=str, default="Null")
-    parser.add_argument("--emulation-speed", type=float, default=0.0)
-    parser.add_argument("--blocking-input", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--gfx-backend", type=str, default=None)
+    parser.add_argument("--emulation-speed", type=float, default=None)
+    parser.add_argument("--blocking-input", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--use-exi-inputs", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--enable-ffw", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--backend", choices=["local", "wsl_exiai"], default=None)
+    parser.add_argument("--wsl-distro", type=str, default=None)
+    parser.add_argument("--wsl-python", type=str, default=None)
+    parser.add_argument("--wsl-dolphin-path", type=str, default=None)
     args = parser.parse_args()
+
+    cfg_eval: Dict[str, Any] = {}
+    if args.config is not None:
+        with open(args.config, "r", encoding="utf-8") as f:
+            cfg_eval = (yaml.safe_load(f) or {}).get("eval_live", {})
+
+    def _pick(arg_val: Any, cfg_key: str, default: Any) -> Any:
+        if arg_val is not None:
+            return arg_val
+        if cfg_key in cfg_eval:
+            return cfg_eval[cfg_key]
+        return default
+
+    args.dolphin_path = _pick(
+        args.dolphin_path, "dolphin_path", r"C:\Users\aiden\AppData\Roaming\Slippi Launcher\netplay"
+    )
+    args.iso_path = _pick(args.iso_path, "iso_path", None)
+    args.port = int(_pick(args.port, "port", 1))
+    args.opponent_port = int(_pick(args.opponent_port, "opponent_port", 2))
+    args.cpu_level = int(_pick(args.cpu_level, "cpu_level", 3))
+    args.opponent_char = str(_pick(args.opponent_char, "opponent_char", "MARTH"))
+    args.stage = str(_pick(args.stage, "stage", "BATTLEFIELD"))
+    args.sample = bool(_pick(args.sample, "sample", False))
+    args.temperature = float(_pick(args.temperature, "temperature", 1.0))
+    args.max_match_frames = int(_pick(args.max_match_frames, "max_match_frames", 29400))
+    args.menu_timeout_sec = float(_pick(args.menu_timeout_sec, "menu_timeout_sec", 120.0))
+    args.gfx_backend = str(_pick(args.gfx_backend, "gfx_backend", "Null"))
+    args.emulation_speed = float(_pick(args.emulation_speed, "emulation_speed", 0.0))
+    args.blocking_input = bool(_pick(args.blocking_input, "blocking_input", False))
+    args.use_exi_inputs = bool(_pick(args.use_exi_inputs, "use_exi_inputs", False))
+    args.enable_ffw = bool(_pick(args.enable_ffw, "enable_ffw", False))
+    args.backend = str(_pick(args.backend, "backend", "local"))
+    args.wsl_distro = str(_pick(args.wsl_distro, "wsl_distro", "Ubuntu"))
+    args.wsl_python = str(_pick(args.wsl_python, "wsl_python", "~/melee-bc-venv/bin/python"))
+    args.wsl_dolphin_path = str(
+        _pick(args.wsl_dolphin_path, "wsl_dolphin_path", "~/slippi-exiai/squashfs-root/AppRun")
+    )
 
     if args.dry_run:
         run_dry_run(args.checkpoint, sample=args.sample, temperature=args.temperature)
     elif args.single_match:
         if not args.iso_path:
-            raise SystemExit("--single-match requires --iso-path")
+            raise SystemExit("--single-match requires --iso-path (or --config with eval_live.iso_path)")
         result = evaluate_vs_cpu(
             checkpoint_path=args.checkpoint,
             iso_path=args.iso_path,
@@ -550,9 +794,17 @@ def main() -> None:
             stage=args.stage,
             sample=args.sample,
             temperature=args.temperature,
+            max_match_frames=args.max_match_frames,
+            menu_timeout_sec=args.menu_timeout_sec,
             gfx_backend=args.gfx_backend,
             emulation_speed=args.emulation_speed,
             blocking_input=args.blocking_input,
+            use_exi_inputs=args.use_exi_inputs,
+            enable_ffw=args.enable_ffw,
+            backend=args.backend,
+            wsl_distro=args.wsl_distro,
+            wsl_python=args.wsl_python,
+            wsl_dolphin_path=args.wsl_dolphin_path,
         )
         print("Single match result:", json.dumps(result))
     else:
