@@ -159,29 +159,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .nav button:hover { color: var(--ink); }
   .nav button.active { color: var(--ink); border-bottom-color: var(--signal); }
 
-  /* Open inline stat strip — no cards, no borders around metrics */
-  .stat-strip {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 20px;
-    padding: 6px 0 26px;
-    border-bottom: 1px solid var(--rule);
-    margin-bottom: 34px;
-  }
-  @media (max-width: 820px) { .stat-strip { grid-template-columns: repeat(2, 1fr); } }
-  .stat { padding: 0; }
-  .stat .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); }
-  .stat .v {
-    font-variant-numeric: tabular-nums;
-    font-size: 24px;
-    font-weight: 600;
-    letter-spacing: -0.02em;
-    margin: 3px 0 2px;
-    color: var(--ink);
-  }
-  .stat .v.signal { color: var(--signal); }
-  .stat .s { font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
   /* Open whitespace layout — zero cards */
   .view { display: none; }
   .view.active { display: block; }
@@ -205,10 +182,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   /* Clean borderless dark table */
   table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
   thead th {
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-size: 12px;
+    font-weight: 500;
     color: var(--ink-3);
     padding: 8px 12px 8px 0;
     border-bottom: 1px solid var(--ink-3);
@@ -270,8 +245,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button onclick="setView('bench', this)">CPU Benchmarks</button>
     <button onclick="setView('rl', this)">Reinforcement Learning</button>
   </nav>
-
-  <div class="stat-strip" id="stat-strip"></div>
 
   <section id="view-bc" class="view active">
     <div class="row">
@@ -464,45 +437,6 @@ function drawHorizBars(elId, rows, pairSpecs) {
 
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${svg}</svg>`;
 }
-
-// --- Stat strip ---
-(function buildStats() {
-  let bestLoss = null, bestLossMeta = "—";
-  let bestF1 = null, bestF1Meta = "—";
-  DATA.full_runs.forEach(r => {
-    r.rows.forEach(x => {
-      if (x.val_loss_total != null && (bestLoss === null || x.val_loss_total < bestLoss)) {
-        bestLoss = x.val_loss_total; bestLossMeta = `${r.label} · ep ${x.epoch}`;
-      }
-      if (x.val_button_macro_f1 != null && (bestF1 === null || x.val_button_macro_f1 > bestF1)) {
-        bestF1 = x.val_button_macro_f1; bestF1Meta = `${r.label} · ep ${x.epoch}`;
-      }
-    });
-  });
-
-  let bestDmg = null, bestDmgMeta = "—", bestStocks = null, bestStocksMeta = "—";
-  DATA.benchmarks.forEach(b => {
-    const s = b.summary;
-    if (s.damage_dealt != null && (bestDmg === null || s.damage_dealt > bestDmg)) {
-      bestDmg = s.damage_dealt; bestDmgMeta = `${b.phase} · ${b.mode}`;
-    }
-    if (s.stocks_taken != null && (bestStocks === null || s.stocks_taken > bestStocks)) {
-      bestStocks = s.stocks_taken; bestStocksMeta = `${b.phase} · ${b.mode}`;
-    }
-  });
-
-  const rlLast = DATA.rl.length ? DATA.rl[DATA.rl.length - 1] : null;
-  const stats = [
-    { k: "Lowest Val Loss", v: bestLoss != null ? bestLoss.toFixed(4) : "—", s: bestLossMeta, cls: "signal" },
-    { k: "Peak Button F1", v: bestF1 != null ? (bestF1 * 100).toFixed(1) + "%" : "—", s: bestF1Meta },
-    { k: "Best CPU Damage", v: bestDmg != null ? bestDmg.toFixed(1) : "—", s: bestDmgMeta },
-    { k: "Best CPU Stocks", v: bestStocks != null ? bestStocks.toFixed(2) : "—", s: bestStocksMeta },
-    { k: "RL Stage", v: rlLast ? String(rlLast.step ?? rlLast.episode ?? DATA.rl.length) : "Idle", s: rlLast ? `win ${((rlLast.win_rate || 0)*100).toFixed(0)}%` : "Awaiting rl_metrics.csv" },
-  ];
-  document.getElementById("stat-strip").innerHTML = stats.map(st =>
-    `<div class="stat"><div class="k">${st.k}</div><div class="v ${st.cls || ""}">${st.v}</div><div class="s">${st.s}</div></div>`
-  ).join("");
-})();
 
 // --- Behavioral Cloning ---
 (function buildBC() {
