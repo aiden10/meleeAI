@@ -97,6 +97,8 @@ class LiveBCAgent:
         checkpoint_path: Path,
         sample: bool = True,
         sample_cstick: bool = False,
+        sample_buttons: Optional[bool] = None,
+        mask_prev_action: bool = False,
         temperature: float = 0.6,
         button_threshold: float = 0.50,
         shield_threshold: float = 0.65,
@@ -145,6 +147,12 @@ class LiveBCAgent:
 
         self.sample = bool(sample)
         self.sample_cstick = bool(sample_cstick)
+        self.mask_prev_action = bool(mask_prev_action)
+        if sample_buttons is None:
+            # v2 prev_action models need stochastic button onset sampling to avoid neutral fixed-point inertia
+            self.sample_buttons = bool(self.sample and self.use_prev_action)
+        else:
+            self.sample_buttons = bool(sample_buttons)
         self.temperature = max(float(temperature), 1e-4)
         self.button_threshold = float(button_threshold)
         self.shield_threshold = float(shield_threshold)
@@ -193,15 +201,21 @@ class LiveBCAgent:
             cont_f, self_act_f, opp_act_f, stage_f = encoded_frame  # type: ignore[misc]
             opp_char_f = OPP_CHAR_UNKNOWN
 
+        in_prev_main = self.prev_main_mask_id if self.mask_prev_action else int(self.prev_main)
+        in_prev_cstick = self.prev_cstick_mask_id if self.mask_prev_action else int(self.prev_cstick)
+        in_prev_buttons = (
+            np.zeros(len(BUTTON_NAMES), dtype=np.float32) if self.mask_prev_action else self.prev_buttons.copy()
+        )
+
         frame_entry: Dict[str, Any] = {
             "cont": cont_f,
             "self_action": int(self_act_f),
             "opp_action": int(opp_act_f),
             "stage_idx": int(stage_f),
             "opp_char": int(opp_char_f),
-            "prev_main": int(self.prev_main),
-            "prev_cstick": int(self.prev_cstick),
-            "prev_buttons": self.prev_buttons.copy(),
+            "prev_main": in_prev_main,
+            "prev_cstick": in_prev_cstick,
+            "prev_buttons": in_prev_buttons,
         }
 
         if self.is_gru and not self.gru_window_mode:
@@ -287,21 +301,25 @@ class LiveBCAgent:
                 return_seq=False,
             )
 
-        # Autoregressive step 1: predict and deterministically threshold buttons first
+        # Autoregressive step 1: predict buttons (stochastic Bernoulli for v2 prev_action, thresholded for v1)
         button_logits = self.model.head.predict_buttons(feat)[0]
-        btn_probs = torch.sigmoid(button_logits)
-        thresholds = torch.tensor(
-            [
-                self.button_threshold,
-                self.button_threshold,
-                self.button_threshold,
-                self.button_threshold,
-                self.shield_threshold,
-            ],
-            device=btn_probs.device,
-            dtype=btn_probs.dtype,
-        )
-        btn_cond = (btn_probs >= thresholds).to(dtype=feat.dtype)
+        if self.sample and self.sample_buttons:
+            btn_probs = torch.sigmoid(button_logits / self.temperature)
+            btn_cond = torch.bernoulli(btn_probs).to(dtype=feat.dtype)
+        else:
+            btn_probs = torch.sigmoid(button_logits)
+            thresholds = torch.tensor(
+                [
+                    self.button_threshold,
+                    self.button_threshold,
+                    self.button_threshold,
+                    self.button_threshold,
+                    self.shield_threshold,
+                ],
+                device=btn_probs.device,
+                dtype=btn_probs.dtype,
+            )
+            btn_cond = (btn_probs >= thresholds).to(dtype=feat.dtype)
         btn_vec = btn_cond.to(torch.int64).cpu().numpy()
 
         # Autoregressive step 2: condition stick heads on chosen buttons
@@ -386,6 +404,7 @@ def run_dry_run(
     checkpoint_path: Path,
     sample: bool = True,
     sample_cstick: bool = False,
+    sample_buttons: Optional[bool] = None,
     temperature: float = 0.6,
     button_threshold: float = 0.50,
     shield_threshold: float = 0.65,
@@ -395,6 +414,7 @@ def run_dry_run(
         checkpoint_path=checkpoint_path,
         sample=sample,
         sample_cstick=sample_cstick,
+        sample_buttons=sample_buttons,
         temperature=temperature,
         button_threshold=button_threshold,
         shield_threshold=shield_threshold,
@@ -582,6 +602,8 @@ def _build_wsl_common_args(
     stage: str,
     sample: bool,
     sample_cstick: bool,
+    sample_buttons: Optional[bool],
+    mask_prev_action: bool,
     temperature: float,
     button_threshold: float,
     shield_threshold: float,
@@ -636,6 +658,12 @@ def _build_wsl_common_args(
         "--sample" if sample else "--no-sample",
         "--sample-cstick" if sample_cstick else "--no-sample-cstick",
     ]
+    if sample_buttons is True:
+        py_args.append("--sample-buttons")
+    elif sample_buttons is False:
+        py_args.append("--no-sample-buttons")
+    if mask_prev_action:
+        py_args.append("--mask-prev-action")
     if gru_window_mode is True:
         py_args.append("--gru-window-mode")
     elif gru_window_mode is False:
@@ -660,6 +688,8 @@ def _evaluate_vs_cpu_via_wsl(
     stage: str,
     sample: bool,
     sample_cstick: bool,
+    sample_buttons: Optional[bool],
+    mask_prev_action: bool,
     temperature: float,
     button_threshold: float,
     shield_threshold: float,
@@ -684,6 +714,8 @@ def _evaluate_vs_cpu_via_wsl(
         stage=stage,
         sample=sample,
         sample_cstick=sample_cstick,
+        sample_buttons=sample_buttons,
+        mask_prev_action=mask_prev_action,
         temperature=temperature,
         button_threshold=button_threshold,
         shield_threshold=shield_threshold,
@@ -735,6 +767,8 @@ def evaluate_vs_cpu(
     stage: str = "BATTLEFIELD",
     sample: bool = True,
     sample_cstick: bool = False,
+    sample_buttons: Optional[bool] = None,
+    mask_prev_action: bool = False,
     temperature: float = 0.6,
     button_threshold: float = 0.50,
     shield_threshold: float = 0.65,
@@ -768,6 +802,8 @@ def evaluate_vs_cpu(
             stage=stage,
             sample=sample,
             sample_cstick=sample_cstick,
+            sample_buttons=sample_buttons,
+            mask_prev_action=mask_prev_action,
             temperature=temperature,
             button_threshold=button_threshold,
             shield_threshold=shield_threshold,
@@ -785,6 +821,8 @@ def evaluate_vs_cpu(
             checkpoint_path=checkpoint_path,
             sample=sample,
             sample_cstick=sample_cstick,
+            sample_buttons=sample_buttons,
+            mask_prev_action=mask_prev_action,
             temperature=temperature,
             button_threshold=button_threshold,
             shield_threshold=shield_threshold,
@@ -992,6 +1030,8 @@ def evaluate_benchmark(
     opponent_char: str = "MARTH",
     sample: bool = True,
     sample_cstick: bool = False,
+    sample_buttons: Optional[bool] = None,
+    mask_prev_action: bool = False,
     temperature: float = 0.6,
     button_threshold: float = 0.50,
     shield_threshold: float = 0.65,
@@ -1035,6 +1075,8 @@ def evaluate_benchmark(
                 stage=st,
                 sample=sample,
                 sample_cstick=sample_cstick,
+                sample_buttons=sample_buttons,
+                mask_prev_action=mask_prev_action,
                 temperature=temperature,
                 button_threshold=button_threshold,
                 shield_threshold=shield_threshold,
@@ -1084,6 +1126,8 @@ def run_live(args: argparse.Namespace) -> None:
         checkpoint_path=args.checkpoint,
         sample=args.sample,
         sample_cstick=args.sample_cstick,
+        sample_buttons=args.sample_buttons,
+        mask_prev_action=args.mask_prev_action,
         temperature=args.temperature,
         button_threshold=args.button_threshold,
         shield_threshold=args.shield_threshold,
@@ -1179,6 +1223,8 @@ def main() -> None:
     parser.add_argument("--stage", type=str, default=None)
     parser.add_argument("--sample", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--sample-cstick", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--sample-buttons", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--mask-prev-action", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--button-threshold", type=float, default=None)
     parser.add_argument("--shield-threshold", type=float, default=None)
@@ -1225,6 +1271,9 @@ def main() -> None:
     args.stage = str(_pick(args.stage, "stage", "BATTLEFIELD"))
     args.sample = bool(_pick(args.sample, "sample", True))
     args.sample_cstick = bool(_pick(args.sample_cstick, "sample_cstick", False))
+    if args.sample_buttons is None and "sample_buttons" in cfg_eval:
+        args.sample_buttons = cfg_eval["sample_buttons"]
+    args.mask_prev_action = bool(_pick(args.mask_prev_action, "mask_prev_action", False))
     args.temperature = float(_pick(args.temperature, "temperature", 0.6))
     args.button_threshold = float(_pick(args.button_threshold, "button_threshold", 0.50))
     args.shield_threshold = float(_pick(args.shield_threshold, "shield_threshold", 0.65))
@@ -1254,6 +1303,8 @@ def main() -> None:
             args.checkpoint,
             sample=args.sample,
             sample_cstick=args.sample_cstick,
+            sample_buttons=args.sample_buttons,
+            mask_prev_action=args.mask_prev_action,
             temperature=args.temperature,
             button_threshold=args.button_threshold,
             shield_threshold=args.shield_threshold,
@@ -1274,6 +1325,8 @@ def main() -> None:
             opponent_char=args.opponent_char,
             sample=args.sample,
             sample_cstick=args.sample_cstick,
+            sample_buttons=args.sample_buttons,
+            mask_prev_action=args.mask_prev_action,
             temperature=args.temperature,
             button_threshold=args.button_threshold,
             shield_threshold=args.shield_threshold,
@@ -1305,6 +1358,8 @@ def main() -> None:
             stage=args.stage,
             sample=args.sample,
             sample_cstick=args.sample_cstick,
+            sample_buttons=args.sample_buttons,
+            mask_prev_action=args.mask_prev_action,
             temperature=args.temperature,
             button_threshold=args.button_threshold,
             shield_threshold=args.shield_threshold,

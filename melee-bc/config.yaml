@@ -83,8 +83,10 @@ eval_live:
     - YOSHIS_STORY
   benchmark_matches: 5
   sample: true
-  sample_cstick: false
-  temperature: 0.6
+  sample_cstick: true
+  sample_buttons: null
+  mask_prev_action: false
+  temperature: 1.0
   button_threshold: 0.50
   shield_threshold: 0.65
   gru_window_mode: null
