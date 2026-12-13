@@ -259,5 +259,92 @@
         "effective_speed_x": 8.96
       }
     ]
+  },
+  "v2_parity_fixed_t1.0": {
+    "summary": {
+      "num_matches": 5,
+      "gru_window_mode": false,
+      "stocks_taken": 0.0,
+      "stocks_lost": 4.0,
+      "win_rate": 0.0,
+      "damage_dealt": 51.4,
+      "damage_taken": 36.3,
+      "self_destructs": 2.6,
+      "air_dodges_per_min": 0.71,
+      "avg_match_frames": 3128.0,
+      "avg_speed_x": 2.4
+    },
+    "matches": [
+      {
+        "stage": "BATTLEFIELD",
+        "cpu_stocks_taken": 0,
+        "cpu_stocks_lost": 4,
+        "cpu_match_won": 0,
+        "cpu_match_frames": 2616,
+        "cpu_damage_dealt": 71.4,
+        "cpu_damage_taken": 27.0,
+        "cpu_self_destructs": 2,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 17.34,
+        "effective_speed_x": 2.51
+      },
+      {
+        "stage": "FINAL_DESTINATION",
+        "cpu_stocks_taken": 0,
+        "cpu_stocks_lost": 4,
+        "cpu_match_won": 0,
+        "cpu_match_frames": 2148,
+        "cpu_damage_dealt": 29.1,
+        "cpu_damage_taken": 21.6,
+        "cpu_self_destructs": 2,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 15.52,
+        "effective_speed_x": 2.31
+      },
+      {
+        "stage": "YOSHIS_STORY",
+        "cpu_stocks_taken": 0,
+        "cpu_stocks_lost": 4,
+        "cpu_match_won": 0,
+        "cpu_match_frames": 6089,
+        "cpu_damage_dealt": 94.3,
+        "cpu_damage_taken": 91.3,
+        "cpu_self_destructs": 4,
+        "cpu_air_dodges_per_min": 3.55,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 38.33,
+        "effective_speed_x": 2.65
+      },
+      {
+        "stage": "BATTLEFIELD",
+        "cpu_stocks_taken": 0,
+        "cpu_stocks_lost": 4,
+        "cpu_match_won": 0,
+        "cpu_match_frames": 1624,
+        "cpu_damage_dealt": 22.0,
+        "cpu_damage_taken": 24.6,
+        "cpu_self_destructs": 1,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 11.48,
+        "effective_speed_x": 2.36
+      },
+      {
+        "stage": "FINAL_DESTINATION",
+        "cpu_stocks_taken": 0,
+        "cpu_stocks_lost": 4,
+        "cpu_match_won": 0,
+        "cpu_match_frames": 3163,
+        "cpu_damage_dealt": 40.1,
+        "cpu_damage_taken": 16.8,
+        "cpu_self_destructs": 4,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 24.21,
+        "effective_speed_x": 2.18
+      }
+    ]
   }
 }
