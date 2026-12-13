@@ -368,7 +368,10 @@ function drawLineChart(elId, seriesList, opts = {}) {
   let maxY = opts.maxY !== undefined ? opts.maxY : Math.max(...ys);
   if (minX === maxX) { minX -= 1; maxX += 1; }
   if (minY === maxY) { minY -= 0.05; maxY += 0.05; }
-  if (opts.minY === undefined) minY = Math.max(0, minY - (maxY - minY) * 0.08);
+  if (opts.minY === undefined) {
+    const pad = (maxY - minY) * 0.08;
+    minY = minY >= 0 ? Math.max(0, minY - pad) : minY - pad;
+  }
   if (opts.maxY === undefined) maxY = maxY + (maxY - minY) * 0.08;
 
   const sx = x => padL + ((x - minX) / (maxX - minX)) * plotW;
@@ -386,13 +389,18 @@ function drawLineChart(elId, seriesList, opts = {}) {
     const fmt = opts.pct ? (yv * 100).toFixed(0) + "%" : yv.toFixed(opts.dec ?? 2);
     svg += `<text x="${padL - 7}" y="${(yp + 3.5).toFixed(1)}" text-anchor="end" class="tick">${fmt}</text>`;
   }
+  if (minY < 0 && maxY > 0) {
+    const y0 = sy(0);
+    svg += `<line x1="${padL}" y1="${y0.toFixed(1)}" x2="${W - padR}" y2="${y0.toFixed(1)}" stroke="#4a4842" stroke-width="0.9" stroke-dasharray="3,3" />`;
+  }
 
+  const fmtX = v => Math.abs(v) >= 1000000 ? (v / 1000000).toFixed(1) + "M" : (Math.abs(v) >= 10000 ? Math.round(v / 1000) + "k" : String(v));
   const xTickVals = maxX - minX <= 8
     ? Array.from({length: Math.round(maxX - minX) + 1}, (_, i) => Math.round(minX) + i)
     : [0, 0.25, 0.5, 0.75, 1].map(t => Math.round(minX + t * (maxX - minX)));
   xTickVals.forEach(xv => {
     const xp = sx(xv);
-    svg += `<text x="${xp.toFixed(1)}" y="${H - 8}" text-anchor="middle" class="tick">${xv}</text>`;
+    svg += `<text x="${xp.toFixed(1)}" y="${H - 8}" text-anchor="middle" class="tick">${fmtX(xv)}</text>`;
   });
 
   // Lines + end-of-line direct labels (with simple vertical collision separation)
