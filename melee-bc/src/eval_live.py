@@ -106,6 +106,8 @@ class LiveBCAgent:
         device: Optional[torch.device] = None,
     ) -> None:
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self.device.type == "cpu":
+            torch.set_num_threads(1)
         ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
         self.config: Dict[str, Any] = ckpt["config"]
 
