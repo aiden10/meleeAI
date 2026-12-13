@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Melee AI Training Dashboard (BC &amp; RL)</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #131a26;
+    --panel-border: #223047;
+    --text: #e5edf8;
+    --muted: #8fa3bf;
+    --accent: #38bdf8;
+    --good: #34d399;
+    --warn: #f59e0b;
+    --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  header {
+    padding: 20px 28px;
+    border-bottom: 1px solid var(--panel-border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: #0e1420;
+  }
+  header h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .tabs { display: flex; gap: 8px; }
+  .tab-btn {
+    background: var(--panel);
+    color: var(--muted);
+    border: 1px solid var(--panel-border);
+    padding: 8px 16px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .tab-btn.active { background: #1d2c44; color: var(--text); border-color: var(--accent); }
+  main { max-width: 1380px; margin: 0 auto; padding: 22px 24px 48px; }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px;
+    margin-bottom: 22px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .kpi .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi .val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+  .kpi .detail { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(560px, 1fr));
+    gap: 18px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .card.wide { grid-column: 1 / -1; }
+  .card h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+  .card .desc { margin: 0 0 12px; font-size: 12px; color: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .chart-wrap { position: relative; width: 100%; }
+  svg { width: 100%; height: auto; display: block; overflow: visible; }
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: rgba(11, 15, 23, 0.96);
+    border: 1px solid var(--accent);
+    color: var(--text);
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    white-space: nowrap;
+    z-index: 100;
+    display: none;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--panel-border); text-align: right; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  tr:hover td { background: rgba(56, 189, 248, 0.05); }
+  .section { display: none; }
+  .section.active { display: block; }
+  .empty {
+    padding: 28px;
+    text-align: center;
+    color: var(--muted);
+    background: rgba(255,255,255,0.02);
+    border: 1px dashed var(--panel-border);
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  code { background: #0d131d; padding: 2px 6px; border-radius: 4px; color: var(--accent); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>SSBM Ganondorf AI — Training &amp; Benchmark Dashboard</h1>
+    <div class="sub">Generated <span id="gen-time"></span> &middot; Re-run <code>python visualize.py</code> anytime to refresh</div>
+  </div>
+  <div class="tabs">
+    <button class="tab-btn active" onclick="showTab('bc', this)">Behavioral Cloning</button>
+    <button class="tab-btn" onclick="showTab('bench', this)">CPU Benchmarks</button>
+    <button class="tab-btn" onclick="showTab('rl', this)">Reinforcement Learning</button>
+  </div>
+</header>
+
+<main>
+  <div class="kpis" id="kpi-row"></div>
+
+  <section id="tab-bc" class="section active">
+    <div class="grid">
+      <div class="card">
+        <h2>Full-Epoch Validation Loss (Phases A / B / C)</h2>
+        <p class="desc">Lower is better &middot; Locked 10% Ganondorf validation split</p>
+        <div class="legend" id="leg-val-loss"></div>
+        <div class="chart-wrap" id="chart-val-loss"></div>
+      </div>
+      <div class="card">
+        <h2>Button Macro F1 &amp; Non-Neutral Stick Accuracy</h2>
+        <p class="desc">Solid = Button Macro F1, Dashed = Non-Neutral Stick Acc</p>
+        <div class="legend" id="leg-acc-f1"></div>
+        <div class="chart-wrap" id="chart-acc-f1"></div>
+      </div>
+      <div class="card">
+        <h2>v1 Incremental Batches — Train vs. Val Loss</h2>
+        <p class="desc">48 incremental 50-replay batches (state/metrics.csv)</p>
+        <div class="legend" id="leg-inc-loss"></div>
+        <div class="chart-wrap" id="chart-inc-loss"></div>
+      </div>
+      <div class="card">
+        <h2>v1 Incremental Batches — Stick Acc &amp; Button F1</h2>
+        <p class="desc">Validation non-neutral stick accuracy and button macro F1</p>
+        <div class="legend" id="leg-inc-acc"></div>
+        <div class="chart-wrap" id="chart-inc-acc"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-bench" class="section">
+    <div class="grid">
+      <div class="card">
+        <h2>Avg Damage Dealt vs. Taken (5-Match Lv.3 Marth)</h2>
+        <p class="desc">Higher Damage Dealt and lower Damage Taken = stronger neutral</p>
+        <div class="legend" id="leg-bench-dmg"></div>
+        <div class="chart-wrap" id="chart-bench-dmg"></div>
+      </div>
+      <div class="card">
+        <h2>Avg Stocks Taken, Self-Destructs &amp; Air-Dodges/min</h2>
+        <p class="desc">Tracks recovery stability and stray air-dodge reduction</p>
+        <div class="legend" id="leg-bench-sd"></div>
+        <div class="chart-wrap" id="chart-bench-sd"></div>
+      </div>
+      <div class="card wide">
+        <h2>All Benchmark Runs</h2>
+        <div id="bench-table"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-rl" class="section">
+    <div id="rl-content"></div>
+  </section>
+</main>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+const DATA = {"generated_at": "2026-12-13 02:51:53", "incremental": [{"batch_id": 0, "next_train_idx": 50, "train_frames": 470010, "val_frames": 2269824, "train_loss_total": 2.2020337172349294, "val_loss_total": 1.9737879779276586, "val_loss_main": 1.6274722432791733, "val_loss_cstick": 0.15977532023612614, "val_loss_buttons": 0.17761871458000725, "val_main_acc_all": 0.4753769455252918, "val_main_acc_non_neutral": 0.3414723360492793, "val_button_macro_f1": 0.17063605785369873, "cpu_stocks_taken": 2, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 27211, "cpu_eval_status": "ok"}, {"batch_id": 1, "next_train_idx": 100, "train_frames": 893894, "val_frames": 2269824, "train_loss_total": 1.7787757098674775, "val_loss_total": 1.7866495708211092, "val_loss_main": 1.4881063909530101, "val_loss_cstick": 0.1396841610663838, "val_loss_buttons": 0.15246739825286862, "val_main_acc_all": 0.525987477443185, "val_main_acc_non_neutral": 0.3830510922979872, "val_button_macro_f1": 0.291461706161499, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 2, "next_train_idx": 150, "train_frames": 1347484, "val_frames": 2269824, "train_loss_total": 1.7246760431925456, "val_loss_total": 1.7319647764881296, "val_loss_main": 1.4446528419211102, "val_loss_cstick": 0.1349922474189061, "val_loss_buttons": 0.14654387053051207, "val_main_acc_all": 0.5413428530141544, "val_main_acc_non_neutral": 0.42079978159341386, "val_button_macro_f1": 0.34163326025009155, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 3, "next_train_idx": 200, "train_frames": 1858621, "val_frames": 2269824, "train_loss_total": 1.6779900332291922, "val_loss_total": 1.6871551045345345, "val_loss_main": 1.40840455134266, "val_loss_cstick": 0.13272729414856416, "val_loss_buttons": 0.1415912747523449, "val_main_acc_all": 0.5537209052331811, "val_main_acc_non_neutral": 0.43531891602478806, "val_button_macro_f1": 0.3526749610900879, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 4, "next_train_idx": 250, "train_frames": 2329361, "val_frames": 2269824, "train_loss_total": 1.6659200811386108, "val_loss_total": 1.659750115607237, "val_loss_main": 1.386322485750543, "val_loss_cstick": 0.13103744564427208, "val_loss_buttons": 0.13860593700962867, "val_main_acc_all": 0.5615210694749901, "val_main_acc_non_neutral": 0.4451399233456496, "val_button_macro_f1": 0.3672018349170685, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 5, "next_train_idx": 300, "train_frames": 2705409, "val_frames": 2269824, "train_loss_total": 1.6509769403934478, "val_loss_total": 1.638044023281197, "val_loss_main": 1.3693526032706012, "val_loss_cstick": 0.12937948577703037, "val_loss_buttons": 0.13600111645903476, "val_main_acc_all": 0.5673774706761405, "val_main_acc_non_neutral": 0.455375081504885, "val_button_macro_f1": 0.3949185013771057, "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4358, "cpu_eval_status": "ok"}, {"batch_id": 6, "next_train_idx": 350, "train_frames": 3107347, "val_frames": 2269824, "train_loss_total": 1.6317961064974467, "val_loss_total": 1.620523290848467, "val_loss_main": 1.3547171850747104, "val_loss_cstick": 0.12836956078883982, "val_loss_buttons": 0.13441421480366525, "val_main_acc_all": 0.5707834616252185, "val_main_acc_non_neutral": 0.45702572108630773, "val_button_macro_f1": 0.41092437505722046, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 7, "next_train_idx": 400, "train_frames": 3509678, "val_frames": 2269824, "train_loss_total": 1.6166859165827434, "val_loss_total": 1.6052068326972446, "val_loss_main": 1.3411575783827057, "val_loss_cstick": 0.12703261992783876, "val_loss_buttons": 0.13368863207847678, "val_main_acc_all": 0.5743044394631478, "val_main_acc_non_neutral": 0.4496909440783719, "val_button_macro_f1": 0.4207913875579834, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 8, "next_train_idx": 450, "train_frames": 3930345, "val_frames": 2269824, "train_loss_total": 1.6014785238107045, "val_loss_total": 1.5849657426165196, "val_loss_main": 1.3244925543572612, "val_loss_cstick": 0.12573327906696566, "val_loss_buttons": 0.13173770042512245, "val_main_acc_all": 0.5813380244459483, "val_main_acc_non_neutral": 0.4641994762482838, "val_button_macro_f1": 0.44456544518470764, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 9, "next_train_idx": 500, "train_frames": 4372822, "val_frames": 2269824, "train_loss_total": 1.5785948900381723, "val_loss_total": 1.5733834094406418, "val_loss_main": 1.31467352323253, "val_loss_cstick": 0.12505833252441767, "val_loss_buttons": 0.1307871479091289, "val_main_acc_all": 0.5849021774375458, "val_main_acc_non_neutral": 0.4778883210788861, "val_button_macro_f1": 0.4628991484642029, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 10, "next_train_idx": 550, "train_frames": 4763271, "val_frames": 2269824, "train_loss_total": 1.565152949889501, "val_loss_total": 1.5598474940571736, "val_loss_main": 1.302056740472168, "val_loss_cstick": 0.12388774445568763, "val_loss_buttons": 0.13056458516172137, "val_main_acc_all": 0.589095894659674, "val_main_acc_non_neutral": 0.4795840202715239, "val_button_macro_f1": 0.4472294747829437, "cpu_stocks_taken": 1, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 11834, "cpu_eval_status": "ok"}, {"batch_id": 11, "next_train_idx": 600, "train_frames": 5148034, "val_frames": 2269824, "train_loss_total": 1.5598610357443492, "val_loss_total": 1.5474739966843998, "val_loss_main": 1.2915015731615873, "val_loss_cstick": 0.12305871843249706, "val_loss_buttons": 0.12962870971137266, "val_main_acc_all": 0.5923992344780917, "val_main_acc_non_neutral": 0.46634842211843786, "val_button_macro_f1": 0.4576255679130554, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 12, "next_train_idx": 650, "train_frames": 5574046, "val_frames": 2269824, "train_loss_total": 1.5397035749753316, "val_loss_total": 1.539502930084555, "val_loss_main": 1.2855114758750787, "val_loss_cstick": 0.12185539241935009, "val_loss_buttons": 0.1287091727267329, "val_main_acc_all": 0.5941064152991598, "val_main_acc_non_neutral": 0.48165808767010004, "val_button_macro_f1": 0.48029908537864685, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 13, "next_train_idx": 700, "train_frames": 5947810, "val_frames": 2269824, "train_loss_total": 1.5350484263896942, "val_loss_total": 1.5254547245670669, "val_loss_main": 1.2734918357998843, "val_loss_cstick": 0.1205439088439764, "val_loss_buttons": 0.12779395598139864, "val_main_acc_all": 0.5989446758867648, "val_main_acc_non_neutral": 0.4889762986445009, "val_button_macro_f1": 0.46694356203079224, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 14, "next_train_idx": 750, "train_frames": 6383498, "val_frames": 2269824, "train_loss_total": 1.5149966263771057, "val_loss_total": 1.5126550539303691, "val_loss_main": 1.2624996876693757, "val_loss_cstick": 0.11933901140493958, "val_loss_buttons": 0.12699057435916106, "val_main_acc_all": 0.6024753461061298, "val_main_acc_non_neutral": 0.4920701710674887, "val_button_macro_f1": 0.4839976727962494, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 15, "next_train_idx": 800, "train_frames": 6779198, "val_frames": 2269824, "train_loss_total": 1.5009373768170675, "val_loss_total": 1.5058824068088388, "val_loss_main": 1.256665753194243, "val_loss_cstick": 0.11909189161909203, "val_loss_buttons": 0.12644714070497173, "val_main_acc_all": 0.60408031635933, "val_main_acc_non_neutral": 0.49537542607838253, "val_button_macro_f1": 0.500342071056366, "cpu_stocks_taken": 2, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 11436, "cpu_eval_status": "ok"}, {"batch_id": 16, "next_train_idx": 850, "train_frames": 7192882, "val_frames": 2269824, "train_loss_total": 1.497633688847224, "val_loss_total": 1.4947119184216084, "val_loss_main": 1.2469153901630265, "val_loss_cstick": 0.11842496086180677, "val_loss_buttons": 0.12572269824045212, "val_main_acc_all": 0.6076180355833757, "val_main_acc_non_neutral": 0.4956610244965251, "val_button_macro_f1": 0.48812517523765564, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 17, "next_train_idx": 900, "train_frames": 7589770, "val_frames": 2269824, "train_loss_total": 1.491906551917394, "val_loss_total": 1.487116779879333, "val_loss_main": 1.2390559135620507, "val_loss_cstick": 0.11865985714353322, "val_loss_buttons": 0.125820623435446, "val_main_acc_all": 0.6107125486381323, "val_main_acc_non_neutral": 0.5023762318502537, "val_button_macro_f1": 0.5014844536781311, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 18, "next_train_idx": 950, "train_frames": 7988630, "val_frames": 2269824, "train_loss_total": 1.4835432688395183, "val_loss_total": 1.4802659857476792, "val_loss_main": 1.233880687034225, "val_loss_cstick": 0.1171000702933182, "val_loss_buttons": 0.12522350978582084, "val_main_acc_all": 0.6131761757739808, "val_main_acc_non_neutral": 0.5074785701790192, "val_button_macro_f1": 0.5027910470962524, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 19, "next_train_idx": 1000, "train_frames": 8405647, "val_frames": 2269824, "train_loss_total": 1.4736995430787405, "val_loss_total": 1.4675207614683563, "val_loss_main": 1.2217635920035257, "val_loss_cstick": 0.11710767146782484, "val_loss_buttons": 0.12480222251206789, "val_main_acc_all": 0.6157724123103818, "val_main_acc_non_neutral": 0.5079729006197021, "val_button_macro_f1": 0.5062513947486877, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 20, "next_train_idx": 1050, "train_frames": 8840891, "val_frames": 2269824, "train_loss_total": 1.4586102370421092, "val_loss_total": 1.464119014048653, "val_loss_main": 1.219193189463989, "val_loss_cstick": 0.1168426446650682, "val_loss_buttons": 0.12433633474147926, "val_main_acc_all": 0.6159226442226358, "val_main_acc_non_neutral": 0.518656666967064, "val_button_macro_f1": 0.500691294670105, "cpu_stocks_taken": 1, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 15230, "cpu_eval_status": "ok"}, {"batch_id": 21, "next_train_idx": 1100, "train_frames": 9226452, "val_frames": 2269824, "train_loss_total": 1.4594065697987875, "val_loss_total": 1.454530422191279, "val_loss_main": 1.2103226222625165, "val_loss_cstick": 0.11646081352673535, "val_loss_buttons": 0.12398492670977491, "val_main_acc_all": 0.6194079364743699, "val_main_acc_non_neutral": 0.5141606454656779, "val_button_macro_f1": 0.5212863087654114, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 22, "next_train_idx": 1150, "train_frames": 9639082, "val_frames": 2269824, "train_loss_total": 1.45985999306043, "val_loss_total": 1.4460245748397926, "val_loss_main": 1.2024123750146805, "val_loss_cstick": 0.11643890487369947, "val_loss_buttons": 0.12359516539622004, "val_main_acc_all": 0.621698862995545, "val_main_acc_non_neutral": 0.5161611596753588, "val_button_macro_f1": 0.5068058371543884, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 23, "next_train_idx": 1200, "train_frames": 10030215, "val_frames": 2269824, "train_loss_total": 1.4400331604480743, "val_loss_total": 1.4363225136339406, "val_loss_main": 1.1937818572799923, "val_loss_cstick": 0.11572127815686607, "val_loss_buttons": 0.12312001164865824, "val_main_acc_all": 0.6245669267749394, "val_main_acc_non_neutral": 0.5176388498666765, "val_button_macro_f1": 0.5159088969230652, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 24, "next_train_idx": 1250, "train_frames": 10472846, "val_frames": 2269824, "train_loss_total": 1.4419129006067912, "val_loss_total": 1.4314792209192426, "val_loss_main": 1.1892211859395498, "val_loss_cstick": 0.11573492194424694, "val_loss_buttons": 0.12292704987309477, "val_main_acc_all": 0.6267146703885411, "val_main_acc_non_neutral": 0.5192152736178627, "val_button_macro_f1": 0.5041577816009521, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 25, "next_train_idx": 1300, "train_frames": 10912021, "val_frames": 2269824, "train_loss_total": 1.4380316106478372, "val_loss_total": 1.4241087214566122, "val_loss_main": 1.1826643924493176, "val_loss_cstick": 0.11476220805209508, "val_loss_buttons": 0.12270881662811516, "val_main_acc_all": 0.6278055038628546, "val_main_acc_non_neutral": 0.5239876165586119, "val_button_macro_f1": 0.5146806836128235, "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 6197, "cpu_eval_status": "ok"}, {"batch_id": 26, "next_train_idx": 1350, "train_frames": 11349401, "val_frames": 2269824, "train_loss_total": 1.4232414070765178, "val_loss_total": 1.421728126774018, "val_loss_main": 1.1805328695273793, "val_loss_cstick": 0.11504700988310952, "val_loss_buttons": 0.12244783393731545, "val_main_acc_all": 0.6297461829639655, "val_main_acc_non_neutral": 0.5220917996808719, "val_button_macro_f1": 0.5160097479820251, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 27, "next_train_idx": 1400, "train_frames": 11746027, "val_frames": 2269824, "train_loss_total": 1.41765345454216, "val_loss_total": 1.4157075256433596, "val_loss_main": 1.1753830157553544, "val_loss_cstick": 0.11428792792575812, "val_loss_buttons": 0.12212036278247766, "val_main_acc_all": 0.6300973115096148, "val_main_acc_non_neutral": 0.5381343465561205, "val_button_macro_f1": 0.5187860727310181, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 28, "next_train_idx": 1450, "train_frames": 12207797, "val_frames": 2269824, "train_loss_total": 1.4244621113936107, "val_loss_total": 1.4161646081087305, "val_loss_main": 1.17584350182644, "val_loss_cstick": 0.11434998909834039, "val_loss_buttons": 0.12209740592816863, "val_main_acc_all": 0.628877393137089, "val_main_acc_non_neutral": 0.5144522076558931, "val_button_macro_f1": 0.5134611129760742, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 29, "next_train_idx": 1500, "train_frames": 12619704, "val_frames": 2269824, "train_loss_total": 1.4135813593864441, "val_loss_total": 1.4035946333905145, "val_loss_main": 1.1638818743842942, "val_loss_cstick": 0.11407747214493773, "val_loss_buttons": 0.12178268135417464, "val_main_acc_all": 0.6340703067726837, "val_main_acc_non_neutral": 0.5301879515900741, "val_button_macro_f1": 0.5303893089294434, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 30, "next_train_idx": 1550, "train_frames": 13014645, "val_frames": 2269824, "train_loss_total": 1.4068696721394858, "val_loss_total": 1.4011428541979303, "val_loss_main": 1.1622037980880913, "val_loss_cstick": 0.11368009702832486, "val_loss_buttons": 0.12139933818325956, "val_main_acc_all": 0.6353025609034004, "val_main_acc_non_neutral": 0.5293702521747888, "val_button_macro_f1": 0.5245130658149719, "cpu_stocks_taken": 2, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 12242, "cpu_eval_status": "ok"}, {"batch_id": 31, "next_train_idx": 1600, "train_frames": 13453425, "val_frames": 2269824, "train_loss_total": 1.411079600652059, "val_loss_total": 1.3924325320924094, "val_loss_main": 1.153923209371122, "val_loss_cstick": 0.11340078814699385, "val_loss_buttons": 0.12120595376738799, "val_main_acc_all": 0.6378322724581289, "val_main_acc_non_neutral": 0.5441637201215019, "val_button_macro_f1": 0.5297852754592896, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 32, "next_train_idx": 1650, "train_frames": 13886541, "val_frames": 2269824, "train_loss_total": 1.4033818606535593, "val_loss_total": 1.3904326432772929, "val_loss_main": 1.1515849955908937, "val_loss_cstick": 0.1132545332339104, "val_loss_buttons": 0.12148025416660005, "val_main_acc_all": 0.6381375824733547, "val_main_acc_non_neutral": 0.5285989376534015, "val_button_macro_f1": 0.5111743211746216, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 33, "next_train_idx": 1700, "train_frames": 14344858, "val_frames": 2269824, "train_loss_total": 1.387632193962733, "val_loss_total": 1.3856796830974913, "val_loss_main": 1.1473823495170143, "val_loss_cstick": 0.11279874757711222, "val_loss_buttons": 0.12126530721167693, "val_main_acc_all": 0.6400187855974736, "val_main_acc_non_neutral": 0.5384245834636529, "val_button_macro_f1": 0.531590461730957, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 34, "next_train_idx": 1750, "train_frames": 14821439, "val_frames": 2269824, "train_loss_total": 1.384641033411026, "val_loss_total": 1.3830160927545303, "val_loss_main": 1.14488334310362, "val_loss_cstick": 0.11327523877426687, "val_loss_buttons": 0.12099675212141786, "val_main_acc_all": 0.6399549039925563, "val_main_acc_non_neutral": 0.5418252588277079, "val_button_macro_f1": 0.5350101590156555, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 35, "next_train_idx": 1800, "train_frames": 15252371, "val_frames": 2269824, "train_loss_total": 1.3884897899627686, "val_loss_total": 1.3749541702766894, "val_loss_main": 1.1381814438484785, "val_loss_cstick": 0.11227552475951713, "val_loss_buttons": 0.12042330888609983, "val_main_acc_all": 0.6432212365364011, "val_main_acc_non_neutral": 0.5396193258021936, "val_button_macro_f1": 0.5263826847076416, "cpu_stocks_taken": 1, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 10017, "cpu_eval_status": "ok"}, {"batch_id": 36, "next_train_idx": 1850, "train_frames": 15660506, "val_frames": 2269824, "train_loss_total": 1.3682210592428843, "val_loss_total": 1.371931655505234, "val_loss_main": 1.134738526899305, "val_loss_cstick": 0.1121262167621128, "val_loss_buttons": 0.12075334508807056, "val_main_acc_all": 0.6441662437263859, "val_main_acc_non_neutral": 0.5466009149751642, "val_button_macro_f1": 0.5214971303939819, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 37, "next_train_idx": 1900, "train_frames": 16093405, "val_frames": 2269824, "train_loss_total": 1.3766618450482686, "val_loss_total": 1.3656007373540702, "val_loss_main": 1.1285474267041147, "val_loss_cstick": 0.11239309969343914, "val_loss_buttons": 0.12057117302669645, "val_main_acc_all": 0.6455927860486099, "val_main_acc_non_neutral": 0.5446872067812064, "val_button_macro_f1": 0.5258804559707642, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 38, "next_train_idx": 1950, "train_frames": 16476345, "val_frames": 2269824, "train_loss_total": 1.3743045405546823, "val_loss_total": 1.3646521793366124, "val_loss_main": 1.1282952809128095, "val_loss_cstick": 0.11275301477647316, "val_loss_buttons": 0.1199869289107716, "val_main_acc_all": 0.6459976632549485, "val_main_acc_non_neutral": 0.5463729663537232, "val_button_macro_f1": 0.53867107629776, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 39, "next_train_idx": 2000, "train_frames": 16909282, "val_frames": 2269824, "train_loss_total": 1.3688685305913288, "val_loss_total": 1.3603920377948486, "val_loss_main": 1.1240360896236326, "val_loss_cstick": 0.11244606515286047, "val_loss_buttons": 0.12008861210710847, "val_main_acc_all": 0.6476374379687588, "val_main_acc_non_neutral": 0.5492322637418562, "val_button_macro_f1": 0.5183181762695312, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 40, "next_train_idx": 2050, "train_frames": 17308607, "val_frames": 2269824, "train_loss_total": 1.3594140295187633, "val_loss_total": 1.3528231202746006, "val_loss_main": 1.1175187199892735, "val_loss_cstick": 0.1113641285221703, "val_loss_buttons": 0.11974822603905994, "val_main_acc_all": 0.6494604868042633, "val_main_acc_non_neutral": 0.5510585032787494, "val_button_macro_f1": 0.5305691361427307, "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 8027, "cpu_eval_status": "ok"}, {"batch_id": 41, "next_train_idx": 2100, "train_frames": 17729211, "val_frames": 2269824, "train_loss_total": 1.3544639523824056, "val_loss_total": 1.3547176441242534, "val_loss_main": 1.119045519219742, "val_loss_cstick": 0.11186445418001398, "val_loss_buttons": 0.11982659899214698, "val_main_acc_all": 0.6484419056279254, "val_main_acc_non_neutral": 0.5473026521557048, "val_button_macro_f1": 0.5319899320602417, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 42, "next_train_idx": 2150, "train_frames": 18178489, "val_frames": 2269824, "train_loss_total": 1.3540445792675018, "val_loss_total": 1.3496772112031883, "val_loss_main": 1.1140055690448727, "val_loss_cstick": 0.11140439236640715, "val_loss_buttons": 0.11997963222480967, "val_main_acc_all": 0.6505900898043196, "val_main_acc_non_neutral": 0.5643139806720774, "val_button_macro_f1": 0.5243735313415527, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 43, "next_train_idx": 2200, "train_frames": 18570860, "val_frames": 2269824, "train_loss_total": 1.3568512813250224, "val_loss_total": 1.3547070621066049, "val_loss_main": 1.1197947987255452, "val_loss_cstick": 0.11158354370409695, "val_loss_buttons": 0.11941366074918215, "val_main_acc_all": 0.6490749943607963, "val_main_acc_non_neutral": 0.5452531024867604, "val_button_macro_f1": 0.5309889316558838, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 44, "next_train_idx": 2250, "train_frames": 18978641, "val_frames": 2269824, "train_loss_total": 1.3505572009086608, "val_loss_total": 1.3453023815789629, "val_loss_main": 1.111237096408697, "val_loss_cstick": 0.11085470113456872, "val_loss_buttons": 0.11909195991923198, "val_main_acc_all": 0.6504825924829414, "val_main_acc_non_neutral": 0.5559302424207083, "val_button_macro_f1": 0.5411423444747925, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 45, "next_train_idx": 2300, "train_frames": 19425369, "val_frames": 2269824, "train_loss_total": 1.3519213926792144, "val_loss_total": 1.3421215470763677, "val_loss_main": 1.108032926880943, "val_loss_cstick": 0.11072612227921907, "val_loss_buttons": 0.11915037392526286, "val_main_acc_all": 0.6528255054136356, "val_main_acc_non_neutral": 0.5580076230259915, "val_button_macro_f1": 0.5377377271652222, "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 3974, "cpu_eval_status": "ok"}, {"batch_id": 46, "next_train_idx": 2350, "train_frames": 19857243, "val_frames": 2269824, "train_loss_total": 1.3422919940948486, "val_loss_total": 1.3361336377135846, "val_loss_main": 1.102449571844998, "val_loss_cstick": 0.11131813977667236, "val_loss_buttons": 0.11868332811899478, "val_main_acc_all": 0.6547741146450121, "val_main_acc_non_neutral": 0.554102014959791, "val_button_macro_f1": 0.5493805408477783, "cpu_stocks_taken": null, "cpu_stocks_lost": null, "cpu_match_won": null, "cpu_match_frames": null, "cpu_eval_status": "skipped"}, {"batch_id": 47, "next_train_idx": 2377, "train_frames": 20055285, "val_frames": 2269824, "train_loss_total": 1.3422106448809306, "val_loss_total": 1.33530396126601, "val_loss_main": 1.1018184706529224, "val_loss_cstick": 0.11098727145076961, "val_loss_buttons": 0.11866123501482614, "val_main_acc_all": 0.6542441176055941, "val_main_acc_non_neutral": 0.5628263508606386, "val_button_macro_f1": 0.5376914739608765, "cpu_stocks_taken": 2, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 8812, "cpu_eval_status": "ok"}], "full_runs": [{"label": "Phase A (v1 Cosine)", "color": "#60a5fa", "file": "full_train_v1_metrics.csv", "rows": [{"epoch": 1, "lr": 0.0002838853508336802, "train_loss_total": 1.3210716544132717, "train_loss_main": 1.0904394867077967, "train_loss_cstick": 0.10974027989593389, "train_loss_buttons": 0.11717468495034832, "val_loss_total": 1.3044357976621428, "val_loss_main": 1.073904940153361, "val_loss_cstick": 0.10909383101544794, "val_loss_buttons": 0.11732262671573616, "val_main_acc_all": 0.6630800449726498, "val_main_acc_non_neutral": 0.5719920058948573, "val_button_macro_f1": 0.5361143350601196, "elapsed_sec": 904.6}, {"epoch": 2, "lr": 0.0002197979926254414, "train_loss_total": 1.2956732838518954, "train_loss_main": 1.0674245553080484, "train_loss_cstick": 0.10844506133458305, "train_loss_buttons": 0.11601746660646797, "val_loss_total": 1.2859417846721422, "val_loss_main": 1.0572803327559026, "val_loss_cstick": 0.10810753065576571, "val_loss_buttons": 0.11640512203251603, "val_main_acc_all": 0.6691739095189759, "val_main_acc_non_neutral": 0.5844244827421688, "val_button_macro_f1": 0.5468488931655884, "elapsed_sec": 818.7}, {"epoch": 3, "lr": 0.0001327470494411754, "train_loss_total": 1.2739605900442263, "train_loss_main": 1.0476846325006504, "train_loss_cstick": 0.10738471485699878, "train_loss_buttons": 0.11505573325241412, "val_loss_total": 1.2605421697603347, "val_loss_main": 1.0331981069833396, "val_loss_cstick": 0.10781978802307066, "val_loss_buttons": 0.11562278032301176, "val_main_acc_all": 0.6771542639429312, "val_main_acc_non_neutral": 0.5878158811274444, "val_button_macro_f1": 0.546394944190979, "elapsed_sec": 825.8}, {"epoch": 4, "lr": 5.921199133590605e-05, "train_loss_total": 1.2584627433978166, "train_loss_main": 1.0335772718632004, "train_loss_cstick": 0.10664421581822557, "train_loss_buttons": 0.11437557569626404, "val_loss_total": 1.250604972872699, "val_loss_main": 1.024245675570239, "val_loss_cstick": 0.10701617395935652, "val_loss_buttons": 0.1152341404880074, "val_main_acc_all": 0.6800478803642925, "val_main_acc_non_neutral": 0.5884665949246974, "val_button_macro_f1": 0.5464433431625366, "elapsed_sec": 958.6}, {"epoch": 5, "lr": 3.0008336809730135e-05, "train_loss_total": 1.2490509680087438, "train_loss_main": 1.0250582025341604, "train_loss_cstick": 0.10605229930787867, "train_loss_buttons": 0.11397774456663991, "val_loss_total": 1.2462414455838677, "val_loss_main": 1.0201951637019604, "val_loss_cstick": 0.10694312828315708, "val_loss_buttons": 0.11504981275934634, "val_main_acc_all": 0.6815673814357412, "val_main_acc_non_neutral": 0.5922343735918871, "val_button_macro_f1": 0.548993706703186, "elapsed_sec": 1056.2}]}, {"label": "Phase B (v2 Stateful)", "color": "#34d399", "file": "full_train_v2_metrics.csv", "rows": [{"epoch": 1, "lr": 0.00028862620974607456, "train_loss_total": 1.7544439326517653, "train_loss_main": 1.403736401751444, "train_loss_cstick": 0.22081924238231732, "train_loss_buttons": 0.16019860651092932, "val_loss_total": 0.7603041377244939, "val_loss_main": 0.6325475611845657, "val_loss_cstick": 0.07957544449361643, "val_loss_buttons": 0.05864590399931727, "val_main_acc_all": 0.8567938395472812, "val_main_acc_non_neutral": 0.799104749828931, "val_button_macro_f1": 0.6816636323928833, "elapsed_sec": 1129.6}, {"epoch": 2, "lr": 0.00023745273425905306, "train_loss_total": 1.0549569279451014, "train_loss_main": 0.8969061329919368, "train_loss_cstick": 0.08197084513616758, "train_loss_buttons": 0.07804358148060273, "val_loss_total": 0.7023148757593466, "val_loss_main": 0.5901881462691634, "val_loss_cstick": 0.06321951441407545, "val_loss_buttons": 0.05367797929468266, "val_main_acc_all": 0.8629995043384677, "val_main_acc_non_neutral": 0.8057939786352332, "val_button_macro_f1": 0.7941632866859436, "elapsed_sec": 1172.8}, {"epoch": 3, "lr": 0.00016309941934552723, "train_loss_total": 0.9988334875749182, "train_loss_main": 0.8530395972180423, "train_loss_cstick": 0.07297602321932689, "train_loss_buttons": 0.0728705860967697, "val_loss_total": 0.6467080370018531, "val_loss_main": 0.5446470686501577, "val_loss_cstick": 0.05422247114880667, "val_loss_buttons": 0.049966486833853206, "val_main_acc_all": 0.8694321091035915, "val_main_acc_non_neutral": 0.8147709660469358, "val_button_macro_f1": 0.8458547592163086, "elapsed_sec": 1236.9}, {"epoch": 4, "lr": 8.901946447137744e-05, "train_loss_total": 0.976001058565574, "train_loss_main": 0.8351433647908789, "train_loss_cstick": 0.06965342233417358, "train_loss_buttons": 0.07068732182217909, "val_loss_total": 0.6371592638238963, "val_loss_main": 0.537350270609772, "val_loss_cstick": 0.05348654315709475, "val_loss_buttons": 0.04871047974836818, "val_main_acc_all": 0.8704832458045791, "val_main_acc_non_neutral": 0.8164042284820321, "val_button_macro_f1": 0.8532805442810059, "elapsed_sec": 1221.1}, {"epoch": 5, "lr": 4.049382902930687e-05, "train_loss_total": 0.962905942333495, "train_loss_main": 0.8246127334298923, "train_loss_cstick": 0.0676365610841999, "train_loss_buttons": 0.06964995228343494, "val_loss_total": 0.6145145924368319, "val_loss_main": 0.5187514226782916, "val_loss_cstick": 0.04938479587582336, "val_loss_buttons": 0.04738051632486871, "val_main_acc_all": 0.8729791457117361, "val_main_acc_non_neutral": 0.8199837732597616, "val_button_macro_f1": 0.8617520332336426, "elapsed_sec": 1097.6}, {"epoch": 6, "lr": 2.9999999999999997e-05, "train_loss_total": 0.9561445289131096, "train_loss_main": 0.8191956003260783, "train_loss_cstick": 0.06683472512426107, "train_loss_buttons": 0.06902104398626122, "val_loss_total": 0.6088755661260221, "val_loss_main": 0.513688676060062, "val_loss_cstick": 0.04883133219977077, "val_loss_buttons": 0.047180819671429765, "val_main_acc_all": 0.8730587506250745, "val_main_acc_non_neutral": 0.8205303999904704, "val_button_macro_f1": 0.8631337285041809, "elapsed_sec": 1067.5}]}], "benchmarks": [{"phase": "PHASE A", "mode": "carried_hidden", "summary": {"num_matches": 5, "gru_window_mode": false, "stocks_taken": 0.0, "stocks_lost": 4.0, "win_rate": 0.0, "damage_dealt": 8.4, "damage_taken": 144.5, "self_destructs": 0.6, "air_dodges_per_min": 0.15, "avg_match_frames": 5621.8, "avg_speed_x": 13.73}, "matches": [{"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 6335, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 112.7, "cpu_self_destructs": 1, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 6.79, "effective_speed_x": 15.55}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4437, "cpu_damage_dealt": 7.0, "cpu_damage_taken": 120.5, "cpu_self_destructs": 0, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 5.09, "effective_speed_x": 14.53}, {"stage": "YOSHIS_STORY", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4050, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 78.8, "cpu_self_destructs": 2, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 4.59, "effective_speed_x": 14.71}, {"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 8368, "cpu_damage_dealt": 21.0, "cpu_damage_taken": 235.2, "cpu_self_destructs": 0, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 14.48, "effective_speed_x": 9.63}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4919, "cpu_damage_dealt": 14.0, "cpu_damage_taken": 175.3, "cpu_self_destructs": 0, "cpu_air_dodges_per_min": 0.73, "cpu_eval_status": "ok", "elapsed_sec": 5.76, "effective_speed_x": 14.23}]}, {"phase": "PHASE A", "mode": "sliding_window_64", "summary": {"num_matches": 5, "gru_window_mode": true, "stocks_taken": 0.0, "stocks_lost": 4.0, "win_rate": 0.0, "damage_dealt": 0.0, "damage_taken": 203.3, "self_destructs": 1.8, "air_dodges_per_min": 0.0, "avg_match_frames": 7578.0, "avg_speed_x": 1.98}, "matches": [{"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 6692, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 166.7, "cpu_self_destructs": 1, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 55.91, "effective_speed_x": 1.99}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 9084, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 287.5, "cpu_self_destructs": 2, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 75.78, "effective_speed_x": 2.0}, {"stage": "YOSHIS_STORY", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 5305, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 141.3, "cpu_self_destructs": 1, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 44.98, "effective_speed_x": 1.97}, {"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 10051, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 242.1, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 83.52, "effective_speed_x": 2.01}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 6758, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 178.8, "cpu_self_destructs": 2, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 58.2, "effective_speed_x": 1.94}]}, {"phase": "PHASE B", "mode": "v2_prev_t0.9", "summary": {"num_matches": 5, "gru_window_mode": false, "stocks_taken": 0.0, "stocks_lost": 4.0, "win_rate": 0.0, "damage_dealt": 10.0, "damage_taken": 81.9, "self_destructs": 2.6, "air_dodges_per_min": 0.86, "avg_match_frames": 3826.8, "avg_speed_x": 9.13}, "matches": [{"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 5980, "cpu_damage_dealt": 18.0, "cpu_damage_taken": 141.7, "cpu_self_destructs": 2, "cpu_air_dodges_per_min": 1.2, "cpu_eval_status": "ok", "elapsed_sec": 11.08, "effective_speed_x": 9.0}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4171, "cpu_damage_dealt": 13.0, "cpu_damage_taken": 121.9, "cpu_self_destructs": 4, "cpu_air_dodges_per_min": 0.86, "cpu_eval_status": "ok", "elapsed_sec": 6.99, "effective_speed_x": 9.95}, {"stage": "YOSHIS_STORY", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 2655, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 33.1, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 1.36, "cpu_eval_status": "ok", "elapsed_sec": 4.92, "effective_speed_x": 8.99}, {"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4030, "cpu_damage_dealt": 7.0, "cpu_damage_taken": 98.6, "cpu_self_destructs": 1, "cpu_air_dodges_per_min": 0.89, "cpu_eval_status": "ok", "elapsed_sec": 6.38, "effective_speed_x": 10.53}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 2298, "cpu_damage_dealt": 12.0, "cpu_damage_taken": 14.0, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 5.35, "effective_speed_x": 7.16}]}, {"phase": "PHASE B", "mode": "v2_prev_t1.0", "summary": {"num_matches": 5, "gru_window_mode": false, "stocks_taken": 0.0, "stocks_lost": 4.0, "win_rate": 0.0, "damage_dealt": 42.4, "damage_taken": 60.0, "self_destructs": 2.6, "air_dodges_per_min": 1.46, "avg_match_frames": 3458.6, "avg_speed_x": 8.61}, "matches": [{"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4196, "cpu_damage_dealt": 53.5, "cpu_damage_taken": 87.2, "cpu_self_destructs": 4, "cpu_air_dodges_per_min": 2.57, "cpu_eval_status": "ok", "elapsed_sec": 8.16, "effective_speed_x": 8.57}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 2810, "cpu_damage_dealt": 28.4, "cpu_damage_taken": 40.6, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 0.0, "cpu_eval_status": "ok", "elapsed_sec": 5.94, "effective_speed_x": 7.88}, {"stage": "YOSHIS_STORY", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 3370, "cpu_damage_dealt": 57.2, "cpu_damage_taken": 75.0, "cpu_self_destructs": 1, "cpu_air_dodges_per_min": 2.14, "cpu_eval_status": "ok", "elapsed_sec": 5.49, "effective_speed_x": 10.23}, {"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 1954, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 9.5, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 1.84, "cpu_eval_status": "ok", "elapsed_sec": 4.82, "effective_speed_x": 6.76}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4963, "cpu_damage_dealt": 73.0, "cpu_damage_taken": 87.9, "cpu_self_destructs": 2, "cpu_air_dodges_per_min": 0.73, "cpu_eval_status": "ok", "elapsed_sec": 8.62, "effective_speed_x": 9.6}]}, {"phase": "PHASE B", "mode": "v2_maskprev_t0.85", "summary": {"num_matches": 5, "gru_window_mode": false, "stocks_taken": 0.2, "stocks_lost": 4.0, "win_rate": 0.0, "damage_dealt": 49.8, "damage_taken": 58.5, "self_destructs": 3.0, "air_dodges_per_min": 8.67, "avg_match_frames": 3857.8, "avg_speed_x": 9.46}, "matches": [{"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 2220, "cpu_damage_dealt": 0.0, "cpu_damage_taken": 27.3, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 12.97, "cpu_eval_status": "ok", "elapsed_sec": 4.12, "effective_speed_x": 8.98}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 5614, "cpu_damage_dealt": 90.4, "cpu_damage_taken": 97.2, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 7.05, "cpu_eval_status": "ok", "elapsed_sec": 10.32, "effective_speed_x": 9.07}, {"stage": "YOSHIS_STORY", "cpu_stocks_taken": 1, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 3602, "cpu_damage_dealt": 56.0, "cpu_damage_taken": 37.7, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 6.0, "cpu_eval_status": "ok", "elapsed_sec": 5.98, "effective_speed_x": 10.04}, {"stage": "BATTLEFIELD", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 3456, "cpu_damage_dealt": 36.7, "cpu_damage_taken": 47.2, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 8.33, "cpu_eval_status": "ok", "elapsed_sec": 5.61, "effective_speed_x": 10.27}, {"stage": "FINAL_DESTINATION", "cpu_stocks_taken": 0, "cpu_stocks_lost": 4, "cpu_match_won": 0, "cpu_match_frames": 4397, "cpu_damage_dealt": 66.0, "cpu_damage_taken": 82.9, "cpu_self_destructs": 3, "cpu_air_dodges_per_min": 9.01, "cpu_eval_status": "ok", "elapsed_sec": 8.18, "effective_speed_x": 8.96}]}], "rl": []};
+
+document.getElementById("gen-time").textContent = DATA.generated_at;
+
+function showTab(name, btn) {
+  document.querySelectorAll(".section").forEach(s => s.classList.remove("active"));
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.getElementById("tab-" + name).classList.add("active");
+  btn.classList.add("active");
+}
+
+const tooltip = document.getElementById("tooltip");
+function showTip(evt, html) {
+  tooltip.innerHTML = html;
+  tooltip.style.display = "block";
+  tooltip.style.left = Math.min(window.innerWidth - 260, evt.clientX + 14) + "px";
+  tooltip.style.top = Math.max(10, evt.clientY - 12) + "px";
+}
+function hideTip() { tooltip.style.display = "none"; }
+
+function renderLegend(elId, items) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.innerHTML = items.map(it =>
+    `<span class="legend-item"><span class="swatch" style="background:${it.color};${it.dashed ? 'border:1px dashed #fff;background:transparent;border-color:'+it.color : ''}"></span>${it.label}</span>`
+  ).join("");
+}
+
+function renderLineChart(containerId, seriesList, opts = {}) {
+  const el = document.getElementById(containerId);
+  const validSeries = seriesList.filter(s => s.points && s.points.length > 0);
+  if (!validSeries.length) {
+    el.innerHTML = `<div class="empty">No data logged yet.</div>`;
+    return;
+  }
+  const W = 600, H = 260, padL = 52, padR = 18, padT = 14, padB = 34;
+  const allX = validSeries.flatMap(s => s.points.map(p => p.x));
+  const allY = validSeries.flatMap(s => s.points.map(p => p.y));
+  let minX = Math.min(...allX), maxX = Math.max(...allX);
+  let minY = opts.minY !== undefined ? opts.minY : Math.min(...allY);
+  let maxY = opts.maxY !== undefined ? opts.maxY : Math.max(...allY);
+  if (minX === maxX) { minX -= 1; maxX += 1; }
+  if (minY === maxY) { minY -= 0.1; maxY += 0.1; }
+  const yPad = (maxY - minY) * 0.08;
+  if (opts.minY === undefined) minY = Math.max(0, minY - yPad);
+  if (opts.maxY === undefined) maxY = maxY + yPad;
+
+  const sx = x => padL + ((x - minX) / (maxX - minX)) * (W - padL - padR);
+  const sy = y => H - padB - ((y - minY) / (maxY - minY)) * (H - padT - padB);
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + (i / 4) * (H - padT - padB);
+    const val = maxY - (i / 4) * (maxY - minY);
+    grid += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#223047" stroke-dasharray="3,3" />`;
+    grid += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" fill="#8fa3bf" font-size="11">${val.toFixed(opts.yDecimals ?? 2)}</text>`;
+  }
+  for (let i = 0; i <= 4; i++) {
+    const gx = padL + (i / 4) * (W - padL - padR);
+    const xv = minX + (i / 4) * (maxX - minX);
+    grid += `<text x="${gx}" y="${H - 12}" text-anchor="middle" fill="#8fa3bf" font-size="11">${Math.round(xv)}</text>`;
+  }
+  if (opts.xLabel) {
+    grid += `<text x="${(padL + W - padR)/2}" y="${H - 1}" text-anchor="middle" fill="#64748b" font-size="10">${opts.xLabel}</text>`;
+  }
+
+  let paths = "";
+  let dots = "";
+  validSeries.forEach((s, si) => {
+    const d = s.points.map((p, idx) => `${idx === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
+    const dash = s.dashed ? `stroke-dasharray="6,4"` : "";
+    paths += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.2" ${dash} />`;
+    const step = s.points.length > 60 ? Math.ceil(s.points.length / 40) : 1;
+    s.points.forEach((p, idx) => {
+      if (idx % step !== 0 && idx !== s.points.length - 1) return;
+      const tip = `<b>${s.label}</b><br>${opts.xName || "x"}: ${p.x}<br>value: ${p.y.toFixed(4)}${p.extra ? "<br>" + p.extra : ""}`;
+      dots += `<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="3.6" fill="${s.color}" stroke="#0b0f17" stroke-width="1"
+        onmousemove='showTip(event, ${JSON.stringify(tip)})' onmouseleave="hideTip()" style="cursor:pointer" />`;
+    });
+  });
+
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}${paths}${dots}</svg>`;
+}
+
+function renderGroupedBars(containerId, categories, seriesList) {
+  const el = document.getElementById(containerId);
+  if (!categories.length) {
+    el.innerHTML = `<div class="empty">No benchmark data yet.</div>`;
+    return;
+  }
+  const W = 600, H = 260, padL = 46, padR = 16, padT = 16, padB = 56;
+  const maxY = Math.max(1, ...seriesList.flatMap(s => s.values)) * 1.15;
+  const sy = y => H - padB - (y / maxY) * (H - padT - padB);
+  const groupW = (W - padL - padR) / categories.length;
+  const barW = Math.min(28, (groupW * 0.72) / seriesList.length);
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + (i / 4) * (H - padT - padB);
+    const val = maxY - (i / 4) * maxY;
+    grid += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#223047" stroke-dasharray="3,3" />`;
+    grid += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" fill="#8fa3bf" font-size="11">${val.toFixed(val >= 10 ? 0 : 1)}</text>`;
+  }
+
+  let bars = "";
+  categories.forEach((cat, ci) => {
+    const gx = padL + ci * groupW + groupW / 2;
+    const totalW = barW * seriesList.length + 3 * (seriesList.length - 1);
+    seriesList.forEach((s, si) => {
+      const v = s.values[ci] || 0;
+      const bx = gx - totalW / 2 + si * (barW + 3);
+      const by = sy(v);
+      const bh = Math.max(1, (H - padB) - by);
+      const tip = `<b>${cat}</b><br>${s.label}: ${v.toFixed(2)}`;
+      bars += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${s.color}"
+        onmousemove='showTip(event, ${JSON.stringify(tip)})' onmouseleave="hideTip()" style="cursor:pointer" />`;
+    });
+    const shortCat = cat.length > 18 ? cat.slice(0, 17) + "…" : cat;
+    bars += `<text x="${gx.toFixed(1)}" y="${H - 36}" text-anchor="middle" fill="#9fb2cc" font-size="10" transform="rotate(-14 ${gx.toFixed(1)} ${H - 36})">${shortCat}</text>`;
+  });
+
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}${bars}</svg>`;
+}
+
+// --- KPIs ---
+(function buildKPIs() {
+  let bestVal = null, bestValLabel = "";
+  let bestF1 = null, bestF1Label = "";
+  DATA.full_runs.forEach(r => {
+    r.rows.forEach(row => {
+      if (row.val_loss_total != null && (bestVal === null || row.val_loss_total < bestVal)) {
+        bestVal = row.val_loss_total; bestValLabel = `${r.label} ep ${row.epoch}`;
+      }
+      if (row.val_button_macro_f1 != null && (bestF1 === null || row.val_button_macro_f1 > bestF1)) {
+        bestF1 = row.val_button_macro_f1; bestF1Label = `${r.label} ep ${row.epoch}`;
+      }
+    });
+  });
+
+  let bestDmg = null, bestDmgLabel = "", bestStocks = null, bestStocksLabel = "";
+  DATA.benchmarks.forEach(b => {
+    const s = b.summary;
+    if (s.damage_dealt != null && (bestDmg === null || s.damage_dealt > bestDmg)) {
+      bestDmg = s.damage_dealt; bestDmgLabel = `${b.phase} (${b.mode})`;
+    }
+    if (s.stocks_taken != null && (bestStocks === null || s.stocks_taken > bestStocks)) {
+      bestStocks = s.stocks_taken; bestStocksLabel = `${b.phase} (${b.mode})`;
+    }
+  });
+
+  const rlLast = DATA.rl.length ? DATA.rl[DATA.rl.length - 1] : null;
+  const kpis = [
+    { label: "Best Val Loss", val: bestVal !== null ? bestVal.toFixed(4) : "—", detail: bestValLabel || "No full-train runs" },
+    { label: "Best Button Macro F1", val: bestF1 !== null ? (bestF1 * 100).toFixed(1) + "%" : "—", detail: bestF1Label || "No full-train runs" },
+    { label: "Best Avg Damage (CPU)", val: bestDmg !== null ? bestDmg.toFixed(1) : "—", detail: bestDmgLabel || "No benchmarks" },
+    { label: "Best Avg Stocks (CPU)", val: bestStocks !== null ? bestStocks.toFixed(2) : "—", detail: bestStocksLabel || "No benchmarks" },
+    { label: "RL Episodes / Steps", val: rlLast ? String(rlLast.step ?? rlLast.episode ?? DATA.rl.length) : "Ready", detail: rlLast ? `win_rate=${((rlLast.win_rate || 0)*100).toFixed(1)}%` : "Drop state/rl_metrics.csv to plot" },
+  ];
+  document.getElementById("kpi-row").innerHTML = kpis.map(k =>
+    `<div class="kpi"><div class="label">${k.label}</div><div class="val">${k.val}</div><div class="detail">${k.detail}</div></div>`
+  ).join("");
+})();
+
+// --- BC Charts ---
+(function buildBC() {
+  const valLossSeries = DATA.full_runs.map(r => ({
+    label: r.label,
+    color: r.color,
+    points: r.rows.filter(x => x.val_loss_total != null).map(x => ({
+      x: x.epoch, y: x.val_loss_total, extra: `train_loss=${(x.train_loss_total ?? 0).toFixed(4)}, lr=${(x.lr ?? 0).toExponential(1)}`
+    })),
+  }));
+  renderLegend("leg-val-loss", valLossSeries);
+  renderLineChart("chart-val-loss", valLossSeries, { xName: "epoch", xLabel: "Epoch" });
+
+  const accF1Series = [];
+  DATA.full_runs.forEach(r => {
+    accF1Series.push({
+      label: r.label + " (Btn F1)",
+      color: r.color,
+      dashed: false,
+      points: r.rows.filter(x => x.val_button_macro_f1 != null).map(x => ({ x: x.epoch, y: x.val_button_macro_f1 })),
+    });
+    accF1Series.push({
+      label: r.label + " (Stick NN)",
+      color: r.color,
+      dashed: true,
+      points: r.rows.filter(x => x.val_main_acc_non_neutral != null).map(x => ({ x: x.epoch, y: x.val_main_acc_non_neutral })),
+    });
+  });
+  renderLegend("leg-acc-f1", DATA.full_runs.map(r => ({ label: r.label, color: r.color })));
+  renderLineChart("chart-acc-f1", accF1Series, { xName: "epoch", xLabel: "Epoch", minY: 0.4, maxY: 1.0 });
+
+  const inc = DATA.incremental;
+  const incLoss = [
+    { label: "Train Loss", color: "#38bdf8", points: inc.filter(r => r.train_loss_total != null).map(r => ({ x: r.batch_id, y: r.train_loss_total })) },
+    { label: "Val Loss", color: "#34d399", points: inc.filter(r => r.val_loss_total != null).map(r => ({ x: r.batch_id, y: r.val_loss_total })) },
+  ];
+  renderLegend("leg-inc-loss", incLoss);
+  renderLineChart("chart-inc-loss", incLoss, { xName: "batch", xLabel: "Batch ID (50 replays/batch)" });
+
+  const incAcc = [
+    { label: "Val Stick Acc (Non-Neutral)", color: "#a78bfa", points: inc.filter(r => r.val_main_acc_non_neutral != null).map(r => ({ x: r.batch_id, y: r.val_main_acc_non_neutral })) },
+    { label: "Val Button Macro F1", color: "#f59e0b", points: inc.filter(r => r.val_button_macro_f1 != null).map(r => ({ x: r.batch_id, y: r.val_button_macro_f1 })) },
+  ];
+  renderLegend("leg-inc-acc", incAcc);
+  renderLineChart("chart-inc-acc", incAcc, { xName: "batch", xLabel: "Batch ID", minY: 0, maxY: 1.0 });
+})();
+
+// --- Benchmarks ---
+(function buildBench() {
+  const b = DATA.benchmarks;
+  const cats = b.map(x => `${x.phase}: ${x.mode}`);
+  const dmgSeries = [
+    { label: "Damage Dealt", color: "#34d399", values: b.map(x => x.summary.damage_dealt || 0) },
+    { label: "Damage Taken", color: "#f87171", values: b.map(x => x.summary.damage_taken || 0) },
+  ];
+  renderLegend("leg-bench-dmg", dmgSeries);
+  renderGroupedBars("chart-bench-dmg", cats, dmgSeries);
+
+  const sdSeries = [
+    { label: "Stocks Taken", color: "#38bdf8", values: b.map(x => x.summary.stocks_taken || 0) },
+    { label: "Self-Destructs", color: "#f59e0b", values: b.map(x => x.summary.self_destructs || 0) },
+    { label: "Air-Dodges/min", color: "#a78bfa", values: b.map(x => x.summary.air_dodges_per_min || 0) },
+  ];
+  renderLegend("leg-bench-sd", sdSeries);
+  renderGroupedBars("chart-bench-sd", cats, sdSeries);
+
+  const tbl = document.getElementById("bench-table");
+  if (!b.length) {
+    tbl.innerHTML = `<div class="empty">No benchmark files found under state/*_benchmark.json.</div>`;
+    return;
+  }
+  tbl.innerHTML = `<table>
+    <thead><tr>
+      <th>Phase</th><th>Mode</th><th>Matches</th><th>Stocks (T-L)</th><th>Win Rate</th>
+      <th>Dmg Dealt</th><th>Dmg Taken</th><th>SDs</th><th>AD/min</th><th>Avg Frames</th><th>Speed</th>
+    </tr></thead>
+    <tbody>${b.map(x => {
+      const s = x.summary;
+      return `<tr>
+        <td>${x.phase}</td><td><code>${x.mode}</code></td><td>${s.num_matches ?? "—"}</td>
+        <td>${(s.stocks_taken ?? 0).toFixed(2)} - ${(s.stocks_lost ?? 0).toFixed(2)}</td>
+        <td>${((s.win_rate ?? 0) * 100).toFixed(1)}%</td>
+        <td style="color:var(--good);font-weight:600">${(s.damage_dealt ?? 0).toFixed(1)}</td>
+        <td>${(s.damage_taken ?? 0).toFixed(1)}</td>
+        <td>${(s.self_destructs ?? 0).toFixed(2)}</td>
+        <td>${(s.air_dodges_per_min ?? 0).toFixed(2)}</td>
+        <td>${Math.round(s.avg_match_frames ?? 0)}</td>
+        <td>${(s.avg_speed_x ?? 0).toFixed(1)}x</td>
+      </tr>`;
+    }).join("")}</tbody>
+  </table>`;
+})();
+
+// --- RL Tab ---
+(function buildRL() {
+  const rl = DATA.rl;
+  const host = document.getElementById("rl-content");
+  if (!rl.length) {
+    host.innerHTML = `<div class="card"><div class="empty">
+      <h2 style="margin-top:0;color:var(--text)">Reinforcement Learning Dashboard Ready</h2>
+      <p>No <code>state/rl_metrics.csv</code> found yet. Once RL training starts writing rows with columns such as:</p>
+      <p><code>step,episode,reward,win_rate,stocks_taken,stocks_lost,damage_dealt,damage_taken,self_destructs,policy_loss,value_loss,entropy,kl_div</code></p>
+      <p>re-run <code>python visualize.py</code> and this tab will automatically render reward, win rate, combat/SD, and PPO diagnostic curves.</p>
+    </div></div>`;
+    return;
+  }
+  host.innerHTML = `<div class="grid">
+    <div class="card">
+      <h2>RL Mean Return &amp; Win Rate</h2>
+      <div class="legend" id="leg-rl-ret"></div>
+      <div class="chart-wrap" id="chart-rl-ret"></div>
+    </div>
+    <div class="card">
+      <h2>RL Stocks Taken, Stocks Lost &amp; Self-Destructs</h2>
+      <div class="legend" id="leg-rl-stocks"></div>
+      <div class="chart-wrap" id="chart-rl-stocks"></div>
+    </div>
+    <div class="card">
+      <h2>RL Damage Dealt vs. Damage Taken</h2>
+      <div class="legend" id="leg-rl-dmg"></div>
+      <div class="chart-wrap" id="chart-rl-dmg"></div>
+    </div>
+    <div class="card">
+      <h2>PPO Diagnostics (Policy Loss, Value Loss, Entropy, KL)</h2>
+      <div class="legend" id="leg-rl-ppo"></div>
+      <div class="chart-wrap" id="chart-rl-ppo"></div>
+    </div>
+  </div>`;
+
+  const xKey = rl[0].step != null ? "step" : (rl[0].episode != null ? "episode" : "update");
+  const getSeries = (key, label, color, dashed = false) => ({
+    label, color, dashed,
+    points: rl.filter(r => r[key] != null).map((r, i) => ({ x: r[xKey] ?? i, y: r[key] })),
+  });
+
+  const retSeries = [
+    getSeries("reward", "Mean Reward", "#34d399"),
+    getSeries("mean_return", "Mean Return", "#34d399"),
+    getSeries("win_rate", "Win Rate", "#38bdf8", true),
+  ].filter(s => s.points.length);
+  renderLegend("leg-rl-ret", retSeries);
+  renderLineChart("chart-rl-ret", retSeries, { xName: xKey, xLabel: xKey });
+
+  const stSeries = [
+    getSeries("stocks_taken", "Stocks Taken", "#34d399"),
+    getSeries("stocks_lost", "Stocks Lost", "#f87171"),
+    getSeries("self_destructs", "Self-Destructs", "#f59e0b", true),
+  ].filter(s => s.points.length);
+  renderLegend("leg-rl-stocks", stSeries);
+  renderLineChart("chart-rl-stocks", stSeries, { xName: xKey, xLabel: xKey, minY: 0, maxY: 4.2 });
+
+  const dmgSeries = [
+    getSeries("damage_dealt", "Damage Dealt", "#34d399"),
+    getSeries("damage_taken", "Damage Taken", "#f87171"),
+  ].filter(s => s.points.length);
+  renderLegend("leg-rl-dmg", dmgSeries);
+  renderLineChart("chart-rl-dmg", dmgSeries, { xName: xKey, xLabel: xKey, minY: 0 });
+
+  const ppoSeries = [
+    getSeries("policy_loss", "Policy Loss", "#38bdf8"),
+    getSeries("value_loss", "Value Loss", "#a78bfa"),
+    getSeries("entropy", "Entropy", "#34d399", true),
+    getSeries("kl_div", "KL Div", "#f59e0b", true),
+  ].filter(s => s.points.length);
+  renderLegend("leg-rl-ppo", ppoSeries);
+  renderLineChart("chart-rl-ppo", ppoSeries, { xName: xKey, xLabel: xKey });
+})();
+</script>
+</body>
+</html>
