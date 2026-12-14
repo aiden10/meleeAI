@@ -1162,17 +1162,53 @@ def run_live(args: argparse.Namespace) -> None:
         shield_threshold=args.shield_threshold,
         gru_window_mode=args.gru_window_mode,
     )
+    opp_type = str(getattr(args, "opponent_type", "cpu")).lower()
     self_char = getattr(melee.Character, str(agent.char_info["libmelee_name"]))
-    opp_char = _resolve_enum_by_name(melee.Character, args.opponent_char)
+    opp_char_name = "FOX" if opp_type == "smashbot" else args.opponent_char
+    opp_char = _resolve_enum_by_name(melee.Character, opp_char_name)
     stage_enum = _resolve_enum_by_name(melee.Stage, args.stage)
+    css_cpu_level = args.cpu_level if opp_type == "cpu" else 0
+
+    opp_ai_agent: Optional[LiveBCAgent] = None
+    if opp_type == "ai":
+        opp_ckpt = args.opponent_checkpoint or args.checkpoint
+        opp_ai_agent = LiveBCAgent(
+            checkpoint_path=opp_ckpt,
+            sample=args.sample,
+            sample_cstick=args.sample_cstick,
+            sample_buttons=args.sample_buttons,
+            mask_prev_action=args.mask_prev_action,
+            temperature=args.temperature,
+            button_threshold=args.button_threshold,
+            shield_threshold=args.shield_threshold,
+            gru_window_mode=args.gru_window_mode,
+        )
 
     console = melee.Console(path=str(Path(args.dolphin_path).expanduser()))
     controller_self = melee.Controller(console=console, port=args.port)
-    controller_opp = melee.Controller(console=console, port=args.opponent_port)
+    controller_opp: Optional[melee.Controller] = None
+    if opp_type != "human":
+        controller_opp = melee.Controller(console=console, port=args.opponent_port)
 
     use_instance_mh = _menu_helper_is_instance_method()
     mh_self = melee.MenuHelper() if use_instance_mh else None
     mh_opp = melee.MenuHelper() if use_instance_mh else None
+
+    smashbot_opp = None
+    if opp_type == "smashbot":
+        from src.smashbot_adapter import SmashBotOpponent
+
+        sb_dir = Path(args.smashbot_dir)
+        if not sb_dir.is_absolute():
+            sb_dir = Path(__file__).resolve().parent.parent / sb_dir
+        smashbot_opp = SmashBotOpponent(
+            console=console,
+            controller=controller_opp,
+            smashbot_dir=sb_dir,
+            port=args.opponent_port,
+            opponent_port=args.port,
+            difficulty=int(args.smashbot_difficulty),
+        )
 
     if args.iso_path:
         console.run(iso_path=args.iso_path)
@@ -1183,8 +1219,8 @@ def run_live(args: argparse.Namespace) -> None:
         raise RuntimeError("Failed to connect to Dolphin console.")
     if not controller_self.connect():
         raise RuntimeError(f"Failed to connect controller on port {args.port}.")
-    if not controller_opp.connect():
-        raise RuntimeError(f"Failed to connect CPU controller on port {args.opponent_port}.")
+    if controller_opp is not None and not controller_opp.connect():
+        raise RuntimeError(f"Failed to connect opponent controller on port {args.opponent_port}.")
 
     in_match = False
     try:
@@ -1197,41 +1233,66 @@ def run_live(args: argparse.Namespace) -> None:
                 cur_frame = int(getattr(gamestate, "frame", -123))
                 if cur_frame < 0 or args.port not in gamestate.players or args.opponent_port not in gamestate.players:
                     agent.reset()
+                    if opp_ai_agent is not None:
+                        opp_ai_agent.reset()
                     in_match = False
                     controller_self.release_all()
+                    if controller_opp is not None and opp_type in ("ai", "smashbot"):
+                        controller_opp.release_all()
                     continue
 
                 if not in_match:
                     agent.reset()
+                    if opp_ai_agent is not None:
+                        opp_ai_agent.reset()
                     in_match = True
                 decoded = agent.step(gamestate, self_port=args.port, opp_port=args.opponent_port)
                 apply_action_to_controller(controller_self, decoded, flush=False)
+                if opp_ai_agent is not None and controller_opp is not None:
+                    opp_decoded = opp_ai_agent.step(gamestate, self_port=args.opponent_port, opp_port=args.port)
+                    apply_action_to_controller(controller_opp, opp_decoded, flush=False)
+                elif smashbot_opp is not None:
+                    smashbot_opp.act(gamestate)
             else:
                 if in_match:
                     agent.reset()
+                    if opp_ai_agent is not None:
+                        opp_ai_agent.reset()
                     in_match = False
 
-                opp_ready = _opp_css_ready(gamestate, args.opponent_port, opp_char, args.cpu_level)
-                _call_menu_helper(
-                    mh_self,
-                    gamestate,
-                    controller_self,
-                    self_char,
-                    stage_enum,
-                    cpu_level=0,
-                    costume=0,
-                    autostart=opp_ready,
-                )
-                _call_menu_helper(
-                    mh_opp,
-                    gamestate,
-                    controller_opp,
-                    opp_char,
-                    stage_enum,
-                    cpu_level=args.cpu_level,
-                    costume=1,
-                    autostart=False,
-                )
+                if opp_type == "human":
+                    _call_menu_helper(
+                        mh_self,
+                        gamestate,
+                        controller_self,
+                        self_char,
+                        stage_enum,
+                        cpu_level=0,
+                        costume=0,
+                        autostart=False,
+                    )
+                else:
+                    opp_ready = _opp_css_ready(gamestate, args.opponent_port, opp_char, css_cpu_level)
+                    _call_menu_helper(
+                        mh_self,
+                        gamestate,
+                        controller_self,
+                        self_char,
+                        stage_enum,
+                        cpu_level=0,
+                        costume=0,
+                        autostart=opp_ready,
+                    )
+                    _call_menu_helper(
+                        mh_opp,
+                        gamestate,
+                        controller_opp,
+                        opp_char,
+                        stage_enum,
+                        cpu_level=css_cpu_level,
+                        costume=1,
+                        autostart=False,
+                    )
     finally:
         _safe_stop_console(console)
 
@@ -1246,6 +1307,10 @@ def main() -> None:
     parser.add_argument("--opponent-port", type=int, default=None)
     parser.add_argument("--cpu-level", type=int, default=None)
     parser.add_argument("--opponent-char", type=str, default=None)
+    parser.add_argument("--opponent-type", choices=["cpu", "human", "smashbot", "ai"], default="cpu")
+    parser.add_argument("--opponent-checkpoint", type=Path, default=None)
+    parser.add_argument("--smashbot-dir", type=Path, default=Path("external/SmashBot"))
+    parser.add_argument("--smashbot-difficulty", type=int, default=4)
     parser.add_argument("--stage", type=str, default=None)
     parser.add_argument("--sample", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--sample-cstick", action=argparse.BooleanOptionalAction, default=None)

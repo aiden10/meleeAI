@@ -230,3 +230,38 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
 ### 4. Evaluation & Live Play
 - **Human Play & Slippi Unranked Testing:** Benchmark against real human players (and record human-vs-AI replays) to expose habits that CPUs never punish (e.g., predictable recovery timings or Unsafe-on-Shield aerials).
 - **Elo Rating Ladder:** Run automated round-robin tournaments across saved checkpoints (`best_phase_c_ft.pt`, `rl_upd25`, `rl_upd50`, `rl_best.pt`, etc.) to track true skill progression independent of CPU quirks.
+
+---
+
+## Running Live Play (1x Speed in Visible Dolphin)
+
+Run all commands from inside `melee-bc/` (`cd C:\Users\aiden\Documents\melee\melee-bc`).
+
+Swap `--checkpoint` to whichever model you want to watch:
+- `checkpoints/rl_league_best.pt` (latest Phase 2 League model — trained vs. Self-Play, SmashBot Fox & Lv.9 CPUs)
+- `checkpoints/rl_best.pt` (Phase 1 Curriculum model — 5–0 vs. Lv.9 Marth)
+- `checkpoints/best_phase_c_ft.pt` (pure Behavioral Cloning baseline before RL)
+
+### 1. Watch Ganondorf vs. Any CPU Character & Level
+Change `--opponent-char` (`MARTH`, `FOX`, `FALCO`, `CPTFALCON`, `PEACH`, `JIGGLYPUFF`, `GANONDORF`, `LUIGI`, `SAMUS`, `DR_MARIO`, `LINK`, `PIKACHU`, etc. — note `SHEIK` cannot be picked by a CPU), `--cpu-level` (`1`–`9`), and `--stage` (`BATTLEFIELD`, `FINAL_DESTINATION`, `YOSHIS_STORY`, `DREAM_LAND_64`, `POKEMON_STADIUM`):
+
+```powershell
+python -m src.eval_live --checkpoint checkpoints/rl_league_best.pt --config config.yaml --backend local --opponent-type cpu --opponent-char FOX --cpu-level 9 --stage BATTLEFIELD --temperature 1.0 --sample --sample-cstick --sample-buttons
+```
+
+### 2. Watch Ganondorf vs. SmashBot (Fox)
+```powershell
+python -m src.eval_live --checkpoint checkpoints/rl_league_best.pt --config config.yaml --backend local --opponent-type smashbot --smashbot-difficulty 4 --stage FINAL_DESTINATION --temperature 1.0 --sample --sample-cstick --sample-buttons
+```
+
+### 3. Watch Ganondorf vs. Another Checkpoint (Self-Play Ditto / Model Showdown)
+```powershell
+python -m src.eval_live --checkpoint checkpoints/rl_league_best.pt --config config.yaml --backend local --opponent-type ai --opponent-checkpoint checkpoints/rl_best.pt --opponent-char GANONDORF --stage BATTLEFIELD --temperature 1.0 --sample --sample-cstick --sample-buttons
+```
+
+### 4. Play Against Ganondorf Yourself (Human on Port 2)
+Leaves Port 2 free for your GameCube adapter/keyboard so you pick your own character & stage and press Start when ready:
+
+```powershell
+python -m src.eval_live --checkpoint checkpoints/rl_league_best.pt --config config.yaml --backend local --opponent-type human --temperature 1.0 --sample --sample-cstick --sample-buttons
+```
