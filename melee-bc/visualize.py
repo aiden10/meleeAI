@@ -431,7 +431,7 @@ function drawLineChart(elId, seriesList, opts = {}) {
     }
   }
   labelSlots.forEach(item => {
-    const valStr = opts.pct ? (item.last.y * 100).toFixed(1) + "%" : item.last.y.toFixed(opts.dec ?? 3);
+    const valStr = item.s.fmt ? item.s.fmt(item.last.y) : (opts.pct ? (item.last.y * 100).toFixed(1) + "%" : item.last.y.toFixed(opts.dec ?? 3));
     svg += `<text x="${(W - padR + 7).toFixed(1)}" y="${(item.y + 3.5).toFixed(1)}" class="direct-label" fill="${item.s.color}">${item.s.short || item.s.label} ${valStr}</text>`;
   });
 
@@ -440,7 +440,7 @@ function drawLineChart(elId, seriesList, opts = {}) {
     const stride = s.pts.length > 55 ? Math.ceil(s.pts.length / 45) : 1;
     s.pts.forEach((p, i) => {
       if (i % stride !== 0 && i !== s.pts.length - 1) return;
-      const valStr = opts.pct ? (p.y * 100).toFixed(2) + "%" : p.y.toFixed(4);
+      const valStr = s.fmt ? s.fmt(p.y) : (opts.pct ? (p.y * 100).toFixed(2) + "%" : p.y.toFixed(4));
       const txt = `${s.label}<br>${opts.xName || "x"} ${p.x} &middot; ${valStr}${p.note ? "<br>" + p.note : ""}`;
       svg += `<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="6" fill="transparent" style="cursor:crosshair"
         onmousemove='showTip(event, ${JSON.stringify(txt)})' onmouseleave="hideTip()" />`;
@@ -727,32 +727,37 @@ function drawHorizBars(elId, rows, pairSpecs) {
     pts: rows.filter(r => r[k] != null && r[k] !== "").map((r, i) => ({ x: r[xKey] ?? i, y: r[k] })),
   });
 
-  const mkSmooth = (rows, xKey, k, label, short, color, dashed = false, win = 10) => ({
-    label, short, color, dashed,
-    pts: smoothPts(rows.filter(r => r[k] != null && r[k] !== "").map((r, i) => ({ x: r[xKey] ?? i, y: r[k] })), win),
+  const mkSmooth = (rows, xKey, k, label, short, color, dashed = false, win = 10, scale = 1, fmt = null) => ({
+    label, short, color, dashed, fmt,
+    pts: smoothPts(rows.filter(r => r[k] != null && r[k] !== "").map((r, i) => ({ x: r[xKey] ?? i, y: r[k] * scale })), win),
   });
 
   if (lg.length) {
     const lx = lg[0].step != null ? "step" : "update";
-    const oppOpts = { xName: lx, minY: 0, maxY: 4.0, dec: 2, height: 185, padR: 92 };
+    const oppOpts = { xName: lx, minY: 0, maxY: 4.0, dec: 2, height: 195, padR: 98 };
+    const winFmt = y => ((y / 4.0) * 100).toFixed(0) + "%";
 
     drawLineChart("c-lg-sp", [
       mkSmooth(lg, lx, "sp_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#eae8e3", false, 10),
+      mkSmooth(lg, lx, "sp_win_rate", "Win Rate (10-upd avg, 100%=4.0)", "Win", "#4ea87f", false, 10, 4.0, winFmt),
       mkSmooth(lg, lx, "sp_sd", "Self-Destructs (10-upd avg)", "SDs", "#e05a3a", true, 10),
     ], oppOpts);
 
     drawLineChart("c-lg-sai", [
       mkSmooth(lg, lx, "sai_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#5da5e8", false, 10),
+      mkSmooth(lg, lx, "sai_win_rate", "Win Rate (10-upd avg, 100%=4.0)", "Win", "#4ea87f", false, 10, 4.0, winFmt),
       mkSmooth(lg, lx, "sai_sd", "Self-Destructs (10-upd avg)", "SDs", "#e05a3a", true, 10),
     ], oppOpts);
 
     drawLineChart("c-lg-sb", [
       mkSmooth(lg, lx, "sb_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#d49448", false, 10),
+      mkSmooth(lg, lx, "sb_win_rate", "Win Rate (10-upd avg, 100%=4.0)", "Win", "#4ea87f", false, 10, 4.0, winFmt),
       mkSmooth(lg, lx, "sb_sd", "Self-Destructs (10-upd avg)", "SDs", "#e05a3a", true, 10),
     ], oppOpts);
 
     drawLineChart("c-lg-cpu", [
-      mkSmooth(lg, lx, "cpu_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#4ea87f", false, 10),
+      mkSmooth(lg, lx, "cpu_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#b496e8", false, 10),
+      mkSmooth(lg, lx, "cpu_win_rate", "Win Rate (10-upd avg, 100%=4.0)", "Win", "#4ea87f", false, 10, 4.0, winFmt),
       mkSmooth(lg, lx, "cpu_sd", "Self-Destructs (10-upd avg)", "SDs", "#e05a3a", true, 10),
     ], oppOpts);
 

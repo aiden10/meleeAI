@@ -188,9 +188,11 @@ def _interleave_league_types(n_sp: int, n_sai: int, n_sb: int, n_cpu: int) -> Li
 
 def _refresh_dashboard(project_root: Path) -> None:
     try:
-        from visualize import build_dashboard
+        import importlib
+        import visualize
 
-        build_dashboard(project_root / "state", project_root / "dashboard.html")
+        importlib.reload(visualize)
+        visualize.build_dashboard(project_root / "state", project_root / "dashboard.html")
     except Exception:
         pass
 
