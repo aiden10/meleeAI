@@ -1184,7 +1184,21 @@ def run_live(args: argparse.Namespace) -> None:
             gru_window_mode=args.gru_window_mode,
         )
 
-    console = melee.Console(path=str(Path(args.dolphin_path).expanduser()))
+    live_port = 51499 if int(args.slippi_port) == 51441 else int(args.slippi_port)
+    live_gfx = "" if str(args.gfx_backend).lower() == "null" else str(args.gfx_backend)
+    init_params = inspect.signature(melee.Console.__init__).parameters
+    console_kwargs: Dict[str, Any] = {
+        "path": str(Path(args.dolphin_path).expanduser()),
+        "slippi_port": live_port,
+        "fullscreen": False,
+        "save_replays": False,
+        "tmp_home_directory": True,
+    }
+    if live_gfx:
+        console_kwargs["gfx_backend"] = live_gfx
+    if "blocking_input" in init_params:
+        console_kwargs["blocking_input"] = False
+    console = melee.Console(**console_kwargs)
     controller_self = melee.Controller(console=console, port=args.port)
     controller_opp: Optional[melee.Controller] = None
     if opp_type != "human":
@@ -1215,8 +1229,14 @@ def run_live(args: argparse.Namespace) -> None:
     else:
         console.run()
 
-    if not console.connect():
-        raise RuntimeError("Failed to connect to Dolphin console.")
+    connected = False
+    for _ in range(8):
+        if console.connect():
+            connected = True
+            break
+        time.sleep(0.5)
+    if not connected:
+        raise RuntimeError(f"Failed to connect to Dolphin console on port {live_port}.")
     if not controller_self.connect():
         raise RuntimeError(f"Failed to connect controller on port {args.port}.")
     if controller_opp is not None and not controller_opp.connect():
