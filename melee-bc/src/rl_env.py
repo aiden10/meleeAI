@@ -136,6 +136,8 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     recovery_bonus = float(task.get("recovery_bonus", 0.0))
     offstage_ad_penalty = float(task.get("offstage_ad_penalty", 0.25))
     low_pct_sd_threshold = float(task.get("low_pct_sd_threshold", 65.0))
+    stall_grace_frames = int(task.get("stall_grace_frames", 180))
+    stall_penalty = float(task.get("stall_penalty", 0.001))
     max_match_frames = int(task.get("max_match_frames", 18000))
     menu_timeout_sec = float(task.get("menu_timeout_sec", 90.0))
     match_timeout_sec = float(task.get("match_timeout_sec", 220.0))
@@ -374,7 +376,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                     if co == last_opp_stocks and cop > prev_opp_pct:
                         d_dealt = cop - prev_opp_pct
                         damage_dealt += d_dealt
-                        step_rew += 0.008 * d_dealt
+                        step_rew += 0.010 * d_dealt
                         any_dmg = True
                     if cs == last_self_stocks and csp > prev_self_pct:
                         d_taken = csp - prev_self_pct
@@ -430,8 +432,8 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                         frames_since_any_damage = 0
                     else:
                         frames_since_any_damage += 1
-                        if frames_since_any_damage > 300:
-                            step_rew -= 0.0002
+                        if frames_since_any_damage > stall_grace_frames:
+                            step_rew -= stall_penalty
 
                     if buf_rew:
                         buf_rew[-1] += step_rew
@@ -447,6 +449,12 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                             buf_rew[-1] += 0.50
                         elif last_self_stocks <= 0:
                             buf_rew[-1] -= 0.25
+                        else:
+                            # Timeout: discourage stalling even when ahead on stocks
+                            if last_self_stocks > last_opp_stocks:
+                                buf_rew[-1] += 0.10
+                            else:
+                                buf_rew[-1] -= 0.50
                     break
 
                 # Encode Port 1 BEFORE Port-2 opponent acts
@@ -593,6 +601,16 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     }
     chunks = compute_gae_and_chunk(episode, chunk_len=chunk_len, gamma=gamma, gae_lambda=gae_lambda)
     mins = max(n_frames / 3600.0, 1e-6)
+    won_ko = last_opp_stocks <= 0 and last_self_stocks > 0
+    won_timeout = (
+        len(buf_cont) >= max_match_frames
+        and last_self_stocks > 0
+        and last_opp_stocks > 0
+        and (
+            last_self_stocks > last_opp_stocks
+            or (last_self_stocks == last_opp_stocks and prev_self_pct < prev_opp_pct)
+        )
+    )
     stats = {
         "stage": stage,
         "opponent_type": opponent_type,
@@ -601,7 +619,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
         "cpu_level": cpu_level if opponent_type == "cpu" else 0,
         "stocks_taken": max(0, 4 - last_opp_stocks),
         "stocks_lost": max(0, 4 - last_self_stocks),
-        "win": int(last_opp_stocks <= 0 and last_self_stocks > 0),
+        "win": int(won_ko or won_timeout),
         "damage_dealt": round(damage_dealt, 1),
         "damage_taken": round(damage_taken, 1),
         "self_destructs": int(self_destructs),
