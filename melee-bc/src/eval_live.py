@@ -1196,6 +1196,8 @@ def run_live(args: argparse.Namespace) -> None:
     }
     if live_gfx:
         console_kwargs["gfx_backend"] = live_gfx
+    if "online_delay" in init_params:
+        console_kwargs["online_delay"] = 0
     if "blocking_input" in init_params:
         console_kwargs["blocking_input"] = False
     console = melee.Console(**console_kwargs)
