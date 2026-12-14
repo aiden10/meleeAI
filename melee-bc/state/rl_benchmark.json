@@ -1,0 +1,263 @@
+{
+  "rl_best_lv3": {
+    "summary": {
+      "num_matches": 5,
+      "gru_window_mode": false,
+      "stocks_taken": 4.0,
+      "stocks_lost": 0.8,
+      "win_rate": 1.0,
+      "damage_dealt": 545.9,
+      "damage_taken": 89.3,
+      "self_destructs": 0.4,
+      "air_dodges_per_min": 0.0,
+      "avg_match_frames": 11816.8,
+      "avg_speed_x": 6.23
+    },
+    "matches": [
+      {
+        "stage": "BATTLEFIELD",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 0,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 11920,
+        "cpu_damage_dealt": 517.4,
+        "cpu_damage_taken": 82.0,
+        "cpu_self_destructs": 0,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 33.61,
+        "effective_speed_x": 5.91
+      },
+      {
+        "stage": "FINAL_DESTINATION",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 0,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 12923,
+        "cpu_damage_dealt": 616.1,
+        "cpu_damage_taken": 92.7,
+        "cpu_self_destructs": 0,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 34.4,
+        "effective_speed_x": 6.26
+      },
+      {
+        "stage": "YOSHIS_STORY",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 3,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 11546,
+        "cpu_damage_dealt": 462.3,
+        "cpu_damage_taken": 61.4,
+        "cpu_self_destructs": 2,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 31.34,
+        "effective_speed_x": 6.14
+      },
+      {
+        "stage": "BATTLEFIELD",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 0,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 12272,
+        "cpu_damage_dealt": 566.6,
+        "cpu_damage_taken": 119.7,
+        "cpu_self_destructs": 0,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 31.62,
+        "effective_speed_x": 6.47
+      },
+      {
+        "stage": "FINAL_DESTINATION",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 1,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 10423,
+        "cpu_damage_dealt": 567.3,
+        "cpu_damage_taken": 90.5,
+        "cpu_self_destructs": 0,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 27.2,
+        "effective_speed_x": 6.39
+      }
+    ]
+  },
+  "rl_best_lv7": {
+    "summary": {
+      "num_matches": 5,
+      "gru_window_mode": false,
+      "stocks_taken": 3.8,
+      "stocks_lost": 3.0,
+      "win_rate": 0.8,
+      "damage_dealt": 552.2,
+      "damage_taken": 378.3,
+      "self_destructs": 1.8,
+      "air_dodges_per_min": 0.0,
+      "avg_match_frames": 14477.2,
+      "avg_speed_x": 6.44
+    },
+    "matches": [
+      {
+        "stage": "BATTLEFIELD",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 3,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 14885,
+        "cpu_damage_dealt": 555.7,
+        "cpu_damage_taken": 348.5,
+        "cpu_self_destructs": 1,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 37.64,
+        "effective_speed_x": 6.59
+      },
+      {
+        "stage": "FINAL_DESTINATION",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 3,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 16105,
+        "cpu_damage_dealt": 604.9,
+        "cpu_damage_taken": 441.7,
+        "cpu_self_destructs": 1,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 41.04,
+        "effective_speed_x": 6.54
+      },
+      {
+        "stage": "YOSHIS_STORY",
+        "cpu_stocks_taken": 3,
+        "cpu_stocks_lost": 4,
+        "cpu_match_won": 0,
+        "cpu_match_frames": 11483,
+        "cpu_damage_dealt": 466.9,
+        "cpu_damage_taken": 301.8,
+        "cpu_self_destructs": 2,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 31.48,
+        "effective_speed_x": 6.08
+      },
+      {
+        "stage": "BATTLEFIELD",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 3,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 17687,
+        "cpu_damage_dealt": 593.7,
+        "cpu_damage_taken": 374.1,
+        "cpu_self_destructs": 3,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 44.63,
+        "effective_speed_x": 6.61
+      },
+      {
+        "stage": "FINAL_DESTINATION",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 2,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 12226,
+        "cpu_damage_dealt": 539.9,
+        "cpu_damage_taken": 425.3,
+        "cpu_self_destructs": 2,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 31.92,
+        "effective_speed_x": 6.38
+      }
+    ]
+  },
+  "rl_best_lv9": {
+    "summary": {
+      "num_matches": 5,
+      "gru_window_mode": false,
+      "stocks_taken": 4.0,
+      "stocks_lost": 2.8,
+      "win_rate": 1.0,
+      "damage_dealt": 595.2,
+      "damage_taken": 437.5,
+      "self_destructs": 1.2,
+      "air_dodges_per_min": 0.0,
+      "avg_match_frames": 14996.6,
+      "avg_speed_x": 6.46
+    },
+    "matches": [
+      {
+        "stage": "BATTLEFIELD",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 3,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 15284,
+        "cpu_damage_dealt": 656.4,
+        "cpu_damage_taken": 353.7,
+        "cpu_self_destructs": 1,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 39.11,
+        "effective_speed_x": 6.51
+      },
+      {
+        "stage": "FINAL_DESTINATION",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 3,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 14771,
+        "cpu_damage_dealt": 585.3,
+        "cpu_damage_taken": 479.0,
+        "cpu_self_destructs": 2,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 37.93,
+        "effective_speed_x": 6.49
+      },
+      {
+        "stage": "YOSHIS_STORY",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 3,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 13275,
+        "cpu_damage_dealt": 558.2,
+        "cpu_damage_taken": 387.2,
+        "cpu_self_destructs": 0,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 35.6,
+        "effective_speed_x": 6.21
+      },
+      {
+        "stage": "BATTLEFIELD",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 2,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 16539,
+        "cpu_damage_dealt": 594.3,
+        "cpu_damage_taken": 456.6,
+        "cpu_self_destructs": 1,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 41.23,
+        "effective_speed_x": 6.69
+      },
+      {
+        "stage": "FINAL_DESTINATION",
+        "cpu_stocks_taken": 4,
+        "cpu_stocks_lost": 3,
+        "cpu_match_won": 1,
+        "cpu_match_frames": 15114,
+        "cpu_damage_dealt": 581.7,
+        "cpu_damage_taken": 510.8,
+        "cpu_self_destructs": 2,
+        "cpu_air_dodges_per_min": 0.0,
+        "cpu_eval_status": "ok",
+        "elapsed_sec": 39.22,
+        "effective_speed_x": 6.42
+      }
+    ]
+  }
+}

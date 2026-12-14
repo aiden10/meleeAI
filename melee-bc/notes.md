@@ -155,7 +155,7 @@ Before fine-tuning `pretrain_best.pt` on the Ganondorf shards, we added **4 targ
 
 ---
 
-### 10. Recurrent PPO Reinforcement Learning (Currently Running)
+### 10. Recurrent PPO Reinforcement Learning (Completed — 100 Updates)
 *Commits: `a25a820`*
 
 With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.7` times/min due to pure-BC covariate shift, we moved to online **Recurrent PPO** initialized from `checkpoints/best_phase_c_ft.pt`:
@@ -170,11 +170,15 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
   - **Dropout trap avoided:** Kept `ac.actor.eval()` during PPO gradient updates (while keeping `requires_grad=True`) so `prev_action` span dropout and trunk dropout never cause `new_logp != old_logp` on epoch 1. Verified `max|new_logp - old_logp| = 6.39e-5` and `bc_kl_init = 0.0` in smoke tests.
   - **2-update Value-Head Warmup:** Froze the actor for Updates 1–2 so the critic learned accurate value baselines before any policy gradients touched the BC weights.
   - **Auto-Curriculum:** Automatically advances CPU level `Lv.3 -> 5 -> 7 -> 9` when rolling 3-update win rate `>= 65%` and avg SDs `<= 1.0`.
-- **Early RL Progress (through Update 29 / 100 — `2.76M` frames, `232` matches):**
-  - **Update 1 (VF Warmup):** `rew=-2.75`, `win=0%`, `st=1.50-3.88`, `dmg=254/105`, `sd=2.75`, `ad/m=8.76`.
-  - **Update 20 (Peak Return):** `rew=+5.123`, `win=75.0%`, `st=3.75-2.00`, `dmg=589/212`, `sd=0.62`, `ad/m=1.62`.
-  - **Update 27:** **`100.0%` win rate (`4.00-2.25`)**, `rew=+4.950`, `dmg=573/201`, `sd=1.12`, `ad/m=0.8`.
-  - **Update 29:** **`87.5%` win rate (`3.88-2.12`)**, `rew=+4.703`, `dmg=556/191`, `sd=1.38`, **`ad/m=0.5`** (a **17x reduction** in panic air-dodges from BC!).
+- **RL Progression (`state/rl_metrics.csv`, 100 updates — `10.09M` frames, `800` matches):**
+  - **Update 1 (VF Warmup, Lv.3):** `rew=-2.75`, `win=0%`, `st=1.50-3.88`, `dmg=254/105`, `sd=2.75`, `ad/m=8.8`.
+  - **Update 31 (Graduated Lv.3 → Lv.5):** `rew=+5.12`, `win=87.5%`, `st=3.75-1.88`, `dmg=522/156`, `sd=0.62`, `ad/m=0.4`.
+  - **Updates 91–92 (Graduated Lv.5 → Lv.7):** Back-to-back **`75.0%` win rates** (`3.75-2.38` and `3.50-2.88`, `0.62–0.75` SDs, **`0.0` AD/min**).
+  - **Updates 93–100 (Lv.7):** Immediately competitive, hitting **`62.5%`** win rate twice (`Upd 95`, `Upd 96`: `3.62-2.50`, `538/452` dmg, `0.88` SDs) and `50.0%` on Updates 93, 98, 99, and 100 (`ad/m=0.0–0.1`, `bc_kl=0.084`).
+- **Final 5-Match Benchmarks of `checkpoints/rl_best.pt` (`state/rl_benchmark.json`):**
+  - **vs. Lv.3 Marth:** **`100%` win rate (5–0)**, `4.00–0.80` stocks (**three 4-stocks**), `545.9 / 89.3` dmg (**`6.11x`**), **`0.40` SDs**, `0.00` AD/min.
+  - **vs. Lv.7 Marth:** **`80%` win rate (4–1)**, `3.80–3.00` stocks, `552.2 / 378.3` dmg (`1.46x`), `1.80` SDs, `0.00` AD/min.
+  - **vs. Lv.9 Marth:** **`100%` win rate (5–0)**, `4.00–2.80` stocks, `595.2 / 437.5` dmg (`1.36x`, peak `656`), `1.20` SDs, `0.00` AD/min.
 
 ---
 
@@ -186,7 +190,9 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
 | **Phase B** | v2 Stateful + stochastic sampling | `0%` | `0.00–4.00` | `42.4 / 60.0` | `0.71x` | `2.60` | `1.46` |
 | **Phase B (Parity Fix)** | Fixed double-flush lag + `action_frame` | `0%` | `0.00–4.00` | `51.4 / 36.3` | `1.42x` | `2.60` | `0.71` |
 | **Phase C Fine-Tune** | Multi-char pretrain + 11-combo buttons + offstage weights + noise + SD mask | `40%` | `2.80–3.00` | `373.5 / 144.1` | `2.59x` | `2.20` | `8.71` |
-| **RL (Update 27–29)** | Recurrent PPO + BC KL anchor + SD penalty (8-ep updates) | **`87–100%`** | **`3.88–2.12`** | **`556 / 191`** | **`2.91x`** | **`1.12–1.38`** | **`0.50`** |
+| **RL (`rl_best.pt`, Lv.3)** | Recurrent PPO (100 updates, 10.09M frames) | **`100%`** | **`4.00–0.80`** | **`545.9 / 89.3`** | **`6.11x`** | **`0.40`** | **`0.00`** |
+| **RL (`rl_best.pt`, Lv.7)** | Same checkpoint vs. Lv.7 Marth | **`80%`** | **`3.80–3.00`** | **`552.2 / 378.3`** | **`1.46x`** | `1.80` | **`0.00`** |
+| **RL (`rl_best.pt`, Lv.9)** | Same checkpoint vs. Lv.9 Marth | **`100%`** | **`4.00–2.80`** | **`595.2 / 437.5`** | **`1.36x`** | `1.20` | **`0.00`** |
 
 ---
 
