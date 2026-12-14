@@ -180,6 +180,20 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
   - **vs. Lv.7 Marth:** **`80%` win rate (4–1)**, `3.80–3.00` stocks, `552.2 / 378.3` dmg (`1.46x`), `1.80` SDs, `0.00` AD/min.
   - **vs. Lv.9 Marth:** **`100%` win rate (5–0)**, `4.00–2.80` stocks, `595.2 / 437.5` dmg (`1.36x`, peak `656`), `1.20` SDs, `0.00` AD/min.
 
+### 11. First League Attempt (Reward-Hacking Post-Mortem) & Clean 4-Way League with `slippi-ai`
+- **Attempt 1 (`34a402e`, aborted at Update 97):**
+  - Added `altf4/SmashBot` Fox (`330 KB`, shimmed in `src/smashbot_adapter.py` for `melee 0.49.0`) + PFSP self-play + rotated Lv.9 CPUs + a `+0.20` hit-induced offstage recovery bonus (`--kl-coef 0.025`).
+  - **What went wrong (caught by watching live gameplay video!):**
+    1. **Recovery-Bonus Reward Hack:** Getting tapped for 10% near ledge only cost `-0.06`, while dipping offstage and grabbing ledge paid `+0.20` (`+0.14` net profit). Recoveries doubled (`4.7 -> 10.6/match`), damage dealt collapsed (`595 -> 230`), and the bot literally spammed *Wizard's Foot* off the left ledge to farm recoveries and cheese SmashBot's scripted edgeguarding while losing to Lv.9 CPUs.
+    2. **Windows Live Play `Delay: 2f`:** Windows `libmelee` defaults to `online_delay=2`, adding 2 frames of netplay lag vs. our `0f` WSL2 training. Fixed in `2a406bf` (`online_delay=0`).
+    3. **Wavedash Erasure & Grounded Spam:** Driving total air-dodges to `0.0/min` also wiped out onstage wavedashing/wavelanding (`EscapeAir`), and a loose KL anchor against CPUs rewarded standing still waiting for grounded swings.
+    4. **Missed Low-% SDs:** Dying off the bottom blastzone at `31%` or `60%` after a tiny 4% tap wasn't flagged as an SD by the 180-frame timer alone.
+- **Clean 4-Way League Recipe (Current Run):**
+  - Deleted poisoned league checkpoints/pool and started fresh from **`checkpoints/best_phase_c_ft.pt`** (preserving fluid human BC movement & wavedashing, while seeding Phase 1's `rl_best.pt` into the PFSP self-play pool!).
+  - Added **`vladfi1/slippi-ai` (Phillip II)** via pure **`onnxruntime`** (`src/slippi_ai_adapter.py`, 4 compact ~20 MB official ONNX checkpoints: `ganon_d18_ditto`, `fox_d18_imitation_v3`, `marth_d18_imitation_v3`, `falco_d18_imitation_v3` — `0` errors, `~2.3x` single-threaded CPU speed!).
+  - **Fixed Rewards & Anchor:** `recovery_bonus = 0.0`, tighter BC KL anchor (`kl_coef = 0.08`), **offstage-only** air-dodge penalty (`-0.25` when `is_offstage`, `0.0` for onstage wavedashes!), and low-% (`<65%`) bottom-blastzone SD detection.
+  - **Balanced 8-Match Mix per Update (`--league-mix 2 2 2 2`):** 2 Self-Play + 2 Slippi-AI + 2 SmashBot Fox + 2 rotated Lv.9 CPUs (`Marth, Fox, Falco, Falcon, Peach`).
+
 ---
 
 ## Progression Summary (Lv.3 Marth Benchmarks)
@@ -249,17 +263,22 @@ Change `--opponent-char` (`MARTH`, `FOX`, `FALCO`, `CPTFALCON`, `PEACH`, `JIGGLY
 python -m src.eval_live --checkpoint checkpoints/rl_league_best.pt --config config.yaml --backend local --opponent-type cpu --opponent-char FOX --cpu-level 9 --stage BATTLEFIELD --temperature 1.0 --sample --sample-cstick --sample-buttons
 ```
 
-### 2. Watch Ganondorf vs. SmashBot (Fox)
+### 2. Watch Ganondorf vs. `slippi-ai` (Phillip II ONNX — `GANONDORF`, `FOX`, `MARTH`, or `FALCO`)
+```powershell
+python -m src.eval_live --checkpoint checkpoints/rl_league_best.pt --config config.yaml --backend local --opponent-type slippi_ai --opponent-char FOX --stage BATTLEFIELD --temperature 1.0 --sample --sample-cstick --sample-buttons
+```
+
+### 3. Watch Ganondorf vs. SmashBot (Fox)
 ```powershell
 python -m src.eval_live --checkpoint checkpoints/rl_league_best.pt --config config.yaml --backend local --opponent-type smashbot --smashbot-difficulty 4 --stage FINAL_DESTINATION --temperature 1.0 --sample --sample-cstick --sample-buttons
 ```
 
-### 3. Watch Ganondorf vs. Another Checkpoint (Self-Play Ditto / Model Showdown)
+### 4. Watch Ganondorf vs. Another Checkpoint (Self-Play Ditto / Model Showdown)
 ```powershell
 python -m src.eval_live --checkpoint checkpoints/rl_league_best.pt --config config.yaml --backend local --opponent-type ai --opponent-checkpoint checkpoints/rl_best.pt --opponent-char GANONDORF --stage BATTLEFIELD --temperature 1.0 --sample --sample-cstick --sample-buttons
 ```
 
-### 4. Play Against Ganondorf Yourself (Human on Port 2)
+### 5. Play Against Ganondorf Yourself (Human on Port 2)
 Leaves Port 2 free for your GameCube adapter/keyboard so you pick your own character & stage and press Start when ready:
 
 ```powershell

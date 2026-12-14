@@ -1226,6 +1226,29 @@ def run_live(args: argparse.Namespace) -> None:
             difficulty=int(args.smashbot_difficulty),
         )
 
+    slippi_ai_opp = None
+    if opp_type == "slippi_ai":
+        from src.slippi_ai_adapter import SlippiAIOpponent, resolve_slippi_ai_model
+
+        proj_root = Path(__file__).resolve().parent.parent
+        sai_repo = Path(args.slippi_ai_repo)
+        if not sai_repo.is_absolute():
+            sai_repo = proj_root / sai_repo
+        sai_models_dir = Path(args.slippi_ai_models_dir)
+        if not sai_models_dir.is_absolute():
+            sai_models_dir = proj_root / sai_models_dir
+        sai_model = resolve_slippi_ai_model(sai_models_dir, opp_char_name, explicit_model=args.slippi_ai_model)
+        slippi_ai_opp = SlippiAIOpponent(
+            controller=controller_opp,
+            model_path=sai_model,
+            port=args.opponent_port,
+            opponent_port=args.port,
+            console_delay=0,
+            temperature=args.temperature,
+            num_threads=2,
+            slippi_ai_repo=sai_repo,
+        )
+
     if args.iso_path:
         console.run(iso_path=args.iso_path)
     else:
@@ -1259,7 +1282,9 @@ def run_live(args: argparse.Namespace) -> None:
                         opp_ai_agent.reset()
                     in_match = False
                     controller_self.release_all()
-                    if controller_opp is not None and opp_type in ("ai", "smashbot"):
+                    if slippi_ai_opp is not None:
+                        slippi_ai_opp.act(gamestate)
+                    elif controller_opp is not None and opp_type in ("ai", "smashbot"):
                         controller_opp.release_all()
                     continue
 
@@ -1275,12 +1300,16 @@ def run_live(args: argparse.Namespace) -> None:
                     apply_action_to_controller(controller_opp, opp_decoded, flush=False)
                 elif smashbot_opp is not None:
                     smashbot_opp.act(gamestate)
+                elif slippi_ai_opp is not None:
+                    slippi_ai_opp.act(gamestate)
             else:
                 if in_match:
                     agent.reset()
                     if opp_ai_agent is not None:
                         opp_ai_agent.reset()
                     in_match = False
+                if slippi_ai_opp is not None:
+                    slippi_ai_opp.reset_for_new_match()
 
                 if opp_type == "human":
                     _call_menu_helper(
@@ -1329,10 +1358,13 @@ def main() -> None:
     parser.add_argument("--opponent-port", type=int, default=None)
     parser.add_argument("--cpu-level", type=int, default=None)
     parser.add_argument("--opponent-char", type=str, default=None)
-    parser.add_argument("--opponent-type", choices=["cpu", "human", "smashbot", "ai"], default="cpu")
+    parser.add_argument("--opponent-type", choices=["cpu", "human", "smashbot", "ai", "slippi_ai"], default="cpu")
     parser.add_argument("--opponent-checkpoint", type=Path, default=None)
     parser.add_argument("--smashbot-dir", type=Path, default=Path("external/SmashBot"))
     parser.add_argument("--smashbot-difficulty", type=int, default=4)
+    parser.add_argument("--slippi-ai-repo", type=Path, default=Path("external/slippi-ai"))
+    parser.add_argument("--slippi-ai-models-dir", type=Path, default=Path("external/slippi-ai-models"))
+    parser.add_argument("--slippi-ai-model", type=Path, default=None)
     parser.add_argument("--stage", type=str, default=None)
     parser.add_argument("--sample", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--sample-cstick", action=argparse.BooleanOptionalAction, default=None)

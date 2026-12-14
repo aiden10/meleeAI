@@ -508,12 +508,13 @@ function drawHorizBars(elId, rows, pairSpecs) {
   ];
   if (lgLast) {
     const spW = lgLast.sp_win_rate != null ? `SP ${(lgLast.sp_win_rate*100).toFixed(0)}%` : "";
+    const saiW = lgLast.sai_win_rate != null ? `SAI ${(lgLast.sai_win_rate*100).toFixed(0)}%` : "";
     const sbW = lgLast.sb_win_rate != null ? `SB ${(lgLast.sb_win_rate*100).toFixed(0)}%` : "";
     const cpuW = lgLast.cpu_win_rate != null ? `CPU ${(lgLast.cpu_win_rate*100).toFixed(0)}%` : "";
     items.push({
       lbl: "League RL (Phase 2)",
       val: `Upd ${lgLast.update ?? DATA.rl_league.length}`,
-      ctx: `${((lgLast.step || 0)/1e6).toFixed(2)}M frames · ${[spW, sbW, cpuW].filter(Boolean).join(" · ")}`,
+      ctx: `${((lgLast.step || 0)/1e6).toFixed(2)}M frames · ${[spW, saiW, sbW, cpuW].filter(Boolean).join(" · ")}`,
     });
   }
   document.getElementById("summary-list").innerHTML = items.map(it =>
@@ -623,24 +624,24 @@ function drawHorizBars(elId, rows, pairSpecs) {
       <div class="row">
         <div class="figure">
           <h2>League Win Rate by Opponent</h2>
-          <p class="caption">Phase 2 mixed updates: Self-Play pool, SmashBot Fox (diff 4), and rotated Lv.9 CPUs</p>
+          <p class="caption">4-way mixed updates: Self-Play pool, Slippi-AI (ONNX), SmashBot Fox, and rotated Lv.9 CPUs</p>
           <div class="chart" id="c-lg-win"></div>
         </div>
         <div class="figure">
-          <h2>League Stocks, SmashBot Progress &amp; Self-Destructs</h2>
-          <p class="caption">Overall stocks taken/lost, stocks taken vs. SmashBot Fox, and SD rate</p>
+          <h2>League Stocks &amp; Self-Destructs</h2>
+          <p class="caption">Overall stocks taken/lost, stocks vs. Slippi-AI &amp; SmashBot, and SD rate</p>
           <div class="chart" id="c-lg-stocks"></div>
         </div>
       </div>
       <div class="row">
         <div class="figure">
-          <h2>League Mean Return &amp; Damage Exchange</h2>
-          <p class="caption">Episode return (left/signal) and hit-induced offstage recoveries</p>
+          <h2>League Mean Return &amp; Air-Dodges</h2>
+          <p class="caption">Mean reward alongside total AD/min (includes wavedashes) vs. offstage panic AD/min</p>
           <div class="chart" id="c-lg-ret"></div>
         </div>
         <div class="figure">
           <h2>League PPO &amp; BC Anchor Stability</h2>
-          <p class="caption">BC KL divergence, entropy, value loss, and policy loss</p>
+          <p class="caption">BC KL divergence (anchored at 0.08), entropy, value loss, and policy loss</p>
           <div class="chart" id="c-lg-ppo"></div>
         </div>
       </div>
@@ -686,21 +687,22 @@ function drawHorizBars(elId, rows, pairSpecs) {
     const lx = lg[0].step != null ? "step" : "update";
     drawLineChart("c-lg-win", [
       mkFrom(lg, lx, "sp_win_rate", "Self-Play Win%", "Self-Play", "#eae8e3"),
+      mkFrom(lg, lx, "sai_win_rate", "Slippi-AI Win%", "Slippi-AI", "#5da5e8"),
       mkFrom(lg, lx, "sb_win_rate", "SmashBot Fox Win%", "SmashBot", "#e05a3a"),
       mkFrom(lg, lx, "cpu_win_rate", "Lv.9 CPU Win%", "Lv.9 CPU", "#4ea87f"),
-      mkFrom(lg, lx, "win_rate", "Overall Win%", "All", "#73716a", true),
     ], { xName: lx, pct: true, minY: 0, maxY: 1 });
 
     drawLineChart("c-lg-stocks", [
       mkFrom(lg, lx, "stocks_taken", "Avg Stocks Taken", "Taken", "#4ea87f"),
-      mkFrom(lg, lx, "stocks_lost", "Avg Stocks Lost", "Lost", "#73716a"),
+      mkFrom(lg, lx, "sai_stocks_taken", "vs. Slippi-AI Stocks", "vs SAI", "#5da5e8"),
       mkFrom(lg, lx, "sb_stocks_taken", "vs. SmashBot Stocks", "vs SB", "#d49448"),
       mkFrom(lg, lx, "self_destructs", "Avg Self-Destructs", "SDs", "#e05a3a", true),
     ], { xName: lx, minY: 0, maxY: 4.2, dec: 2 });
 
     drawLineChart("c-lg-ret", [
       mkFrom(lg, lx, "reward", "Mean Reward", "Reward", "#e05a3a"),
-      mkFrom(lg, lx, "recoveries", "Hit Recoveries/Match", "Recov", "#4ea87f", true),
+      mkFrom(lg, lx, "air_dodges_per_min", "Total AD/min (w/ wavedash)", "AD/m", "#73716a", true),
+      mkFrom(lg, lx, "offstage_ad_per_min", "Offstage Panic AD/min", "Off AD/m", "#d49448", true),
     ], { xName: lx, dec: 2 });
 
     drawLineChart("c-lg-ppo", [

@@ -1,4 +1,4 @@
-"""Fast-forward WSL2 ExiAI Dolphin rollout worker for Recurrent PPO (CPU, Self-Play, and SmashBot)."""
+"""Fast-forward WSL2 ExiAI Dolphin rollout worker for Recurrent PPO (CPU, Self-Play, SmashBot, Slippi-AI)."""
 
 from __future__ import annotations
 
@@ -115,7 +115,7 @@ def compute_gae_and_chunk(
 
 
 def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
-    """Run one full ExiAI Dolphin match (vs CPU, Self-Play, or SmashBot) and return GAE chunks + telemetry."""
+    """Run one full ExiAI Dolphin match (vs CPU, Self-Play, SmashBot, or Slippi-AI) and return GAE chunks + telemetry."""
     torch.set_num_threads(1)
     warnings.filterwarnings("ignore", category=RuntimeWarning, module=r"melee\.framedata")
 
@@ -134,9 +134,11 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     gamma = float(task.get("gamma", 0.997))
     gae_lambda = float(task.get("gae_lambda", 0.95))
     recovery_bonus = float(task.get("recovery_bonus", 0.0))
+    offstage_ad_penalty = float(task.get("offstage_ad_penalty", 0.25))
+    low_pct_sd_threshold = float(task.get("low_pct_sd_threshold", 65.0))
     max_match_frames = int(task.get("max_match_frames", 18000))
     menu_timeout_sec = float(task.get("menu_timeout_sec", 90.0))
-    match_timeout_sec = float(task.get("match_timeout_sec", 200.0))
+    match_timeout_sec = float(task.get("match_timeout_sec", 220.0))
     opponent_pool_id = task.get("opponent_pool_id")
 
     ckpt = torch.load(weights_path, map_location="cpu", weights_only=False)
@@ -173,7 +175,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     if opponent_type == "smashbot":
         opponent_char = "FOX"
         css_cpu_level = 0
-    elif opponent_type == "selfplay":
+    elif opponent_type in ("selfplay", "slippi_ai"):
         css_cpu_level = 0
     else:
         opponent_type = "cpu"
@@ -183,7 +185,6 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     opp_char_enum = _resolve_enum_by_name(melee.Character, opponent_char)
     stage_enum = _resolve_enum_by_name(melee.Stage, stage)
 
-    # Optional Port-2 Self-Play agent (loaded before Console startup)
     opp_bc_agent: Optional[LiveBCAgent] = None
     if opponent_type == "selfplay":
         opp_ckpt_path = Path(task["opponent_checkpoint"])
@@ -238,6 +239,21 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
             difficulty=smashbot_diff,
         )
 
+    slippi_ai_opp = None
+    if opponent_type == "slippi_ai":
+        from src.slippi_ai_adapter import SlippiAIOpponent
+
+        slippi_ai_opp = SlippiAIOpponent(
+            controller=controller_opp,
+            model_path=Path(task["slippi_ai_model"]),
+            port=2,
+            opponent_port=1,
+            console_delay=0,
+            temperature=opp_temperature,
+            num_threads=1,
+            slippi_ai_repo=Path(task["slippi_ai_repo"]) if task.get("slippi_ai_repo") else None,
+        )
+
     # Trajectory buffers
     buf_cont: List[np.ndarray] = []
     buf_sa: List[int] = []
@@ -271,11 +287,13 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     last_opp_stocks = 4
     prev_self_pct = 0.0
     prev_opp_pct = 0.0
+    prev_self_y = 0.0
     prev_self_action = -1
     damage_dealt = 0.0
     damage_taken = 0.0
     self_destructs = 0
     air_dodge_entries = 0
+    offstage_air_dodge_entries = 0
     recoveries = 0
     was_hit_offstage = False
     last_self_damaged_frame: Optional[int] = None
@@ -318,7 +336,10 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                     prev_cstick = len(CSTICK_CENTROIDS)
                     prev_buttons = np.zeros(len(BUTTON_NAMES), dtype=np.float32)
                     controller_self.release_all()
-                    if opp_bc_agent is not None:
+                    if slippi_ai_opp is not None:
+                        # Slippi-AI must step from frame -123 so its parser & reaction-delay queue initialize properly
+                        slippi_ai_opp.act(gamestate)
+                    elif opp_bc_agent is not None:
                         opp_bc_agent.reset()
                         controller_opp.release_all()
                     elif smashbot_opp is not None:
@@ -330,7 +351,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                 cs, co = int(me.stock), int(opp.stock)
                 csp, cop = float(me.percent), float(opp.percent)
                 csa = _get_action_id(me)
-                sx, _ = get_player_xy(me)
+                sx, sy = get_player_xy(me)
                 raw_stage = getattr(gamestate, "stage", None)
                 stage_val = int(raw_stage.value) if hasattr(raw_stage, "value") else int(raw_stage or 0)
                 cur_stage_idx = int(stage_maps["libmelee_to_idx"].get(stage_val, 0))
@@ -343,6 +364,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                     match_start = time.monotonic()
                     last_self_stocks, last_opp_stocks = cs, co
                     prev_self_pct, prev_opp_pct = csp, cop
+                    prev_self_y = sy
                     prev_self_action = csa
                     last_self_damaged_frame = None
                     was_hit_offstage = False
@@ -366,7 +388,12 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                         any_dmg = True
                     if cs < last_self_stocks:
                         dropped = last_self_stocks - cs
-                        is_sd = last_self_damaged_frame is None or (cur_frame - last_self_damaged_frame) > SD_DAMAGE_WINDOW_FRAMES
+                        unforced_sd = (
+                            last_self_damaged_frame is None
+                            or (cur_frame - last_self_damaged_frame) > SD_DAMAGE_WINDOW_FRAMES
+                        )
+                        low_pct_bottom_fall = (prev_self_pct < low_pct_sd_threshold) and (prev_self_y < -35.0)
+                        is_sd = unforced_sd or low_pct_bottom_fall
                         if is_sd:
                             self_destructs += dropped
                             step_rew -= 1.50 * dropped
@@ -376,8 +403,6 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                         was_hit_offstage = False
                         any_dmg = True
                     else:
-                        # Non-exploitable hit-induced offstage recovery bonus:
-                        # only arms when knocked offstage after taking opponent damage, never on voluntary offstage jumps.
                         recently_hit = (
                             last_self_damaged_frame is not None
                             and (cur_frame - last_self_damaged_frame) <= SD_DAMAGE_WINDOW_FRAMES
@@ -393,8 +418,13 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                                 recoveries += 1
                                 was_hit_offstage = False
 
+                    # Surgical offstage-only air-dodge penalty: suppresses offstage panic ADs without killing wavedashing!
                     if csa == AIRDODGE_ACTION_ID and prev_self_action != AIRDODGE_ACTION_ID:
                         air_dodge_entries += 1
+                        if is_offstage:
+                            offstage_air_dodge_entries += 1
+                            if offstage_ad_penalty > 0.0:
+                                step_rew -= offstage_ad_penalty
 
                     if any_dmg:
                         frames_since_any_damage = 0
@@ -403,12 +433,12 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                         if frames_since_any_damage > 300:
                             step_rew -= 0.0002
 
-                    # Credit frame-t transition reward to the action sent at step t-1
                     if buf_rew:
                         buf_rew[-1] += step_rew
 
                     last_self_stocks, last_opp_stocks = cs, co
                     prev_self_pct, prev_opp_pct = csp, cop
+                    prev_self_y = sy
                     prev_self_action = csa
 
                 if last_self_stocks <= 0 or last_opp_stocks <= 0 or len(buf_cont) >= max_match_frames:
@@ -419,7 +449,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                             buf_rew[-1] -= 0.25
                     break
 
-                # Encode Port 1 BEFORE any Port-2 opponent acts (SmashBot mutates gamestate.projectiles/custom)
+                # Encode Port 1 BEFORE Port-2 opponent acts
                 encoded = encode_libmelee_frame(
                     gamestate=gamestate,
                     self_port=1,
@@ -517,15 +547,18 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                 decoded = decode_controller(main_cls, cstick_cls, btn_vec_np > 0.5, main_centroids=stick_centroids)
                 apply_action_to_controller(controller_self, decoded, flush=False)
 
-                # Port-2 opponent acts AFTER Port-1 has encoded & queued its inputs
                 if opp_bc_agent is not None:
                     opp_decoded = opp_bc_agent.step(gamestate, self_port=2, opp_port=1)
                     apply_action_to_controller(controller_opp, opp_decoded, flush=False)
                 elif smashbot_opp is not None:
                     smashbot_opp.act(gamestate)
+                elif slippi_ai_opp is not None:
+                    slippi_ai_opp.act(gamestate)
             else:
                 if active_started:
                     break
+                if slippi_ai_opp is not None:
+                    slippi_ai_opp.reset_for_new_match()
                 opp_ready = _opp_css_ready(gamestate, 2, opp_char_enum, css_cpu_level)
                 _call_menu_helper(mh_self, gamestate, controller_self, self_char_enum, stage_enum, 0, 0, autostart=opp_ready)
                 _call_menu_helper(mh_opp, gamestate, controller_opp, opp_char_enum, stage_enum, css_cpu_level, 1, autostart=False)
@@ -559,6 +592,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
         "ref_hx_starts": ref_hx_starts,
     }
     chunks = compute_gae_and_chunk(episode, chunk_len=chunk_len, gamma=gamma, gae_lambda=gae_lambda)
+    mins = max(n_frames / 3600.0, 1e-6)
     stats = {
         "stage": stage,
         "opponent_type": opponent_type,
@@ -572,12 +606,14 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
         "damage_taken": round(damage_taken, 1),
         "self_destructs": int(self_destructs),
         "recoveries": int(recoveries),
-        "air_dodges_per_min": round(air_dodge_entries / max(n_frames / 3600.0, 1e-6), 2),
+        "air_dodges_per_min": round(air_dodge_entries / mins, 2),
+        "offstage_ad_per_min": round(offstage_air_dodge_entries / mins, 2),
         "frames": n_frames,
         "total_reward": round(float(episode["rewards"].sum()), 4),
         "elapsed_sec": elapsed,
         "effective_speed_x": speed_x,
         "smashbot_errors": int(smashbot_opp.error_count) if smashbot_opp is not None else 0,
+        "slippi_ai_errors": int(slippi_ai_opp.error_count) if slippi_ai_opp is not None else 0,
         "status": status,
     }
     return {"status": status, "chunks": chunks, "stats": stats}

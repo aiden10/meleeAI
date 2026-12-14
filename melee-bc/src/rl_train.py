@@ -1,4 +1,4 @@
-"""Recurrent PPO RL training (Curriculum mode & Mixed-Opponent League: Self-Play + SmashBot + Lv.9 CPU)."""
+"""Recurrent PPO RL training (Curriculum mode & 4-Way League: Self-Play + Slippi-AI + SmashBot + Lv.9 CPU)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from src.rl_model import (
     load_actor_critic_from_bc,
     save_rl_checkpoint,
 )
+from src.slippi_ai_adapter import resolve_slippi_ai_model
 
 RL_METRICS_HEADER = [
     "step",
@@ -52,9 +53,13 @@ RL_METRICS_HEADER = [
 ]
 
 RL_LEAGUE_METRICS_HEADER = RL_METRICS_HEADER + [
+    "offstage_ad_per_min",
     "sp_win_rate",
     "sp_stocks_taken",
     "sp_sd",
+    "sai_win_rate",
+    "sai_stocks_taken",
+    "sai_sd",
     "sb_win_rate",
     "sb_stocks_taken",
     "sb_sd",
@@ -64,11 +69,13 @@ RL_LEAGUE_METRICS_HEADER = RL_METRICS_HEADER + [
     "recoveries",
     "pool_size",
     "sb_errors",
+    "sai_errors",
 ]
 
 CURRICULUM_LEVELS = (3, 5, 7, 9)
 DEFAULT_STAGES = ("BATTLEFIELD", "FINAL_DESTINATION", "YOSHIS_STORY", "DREAM_LAND_64", "POKEMON_STADIUM")
 DEFAULT_OPPONENTS = ("MARTH", "FOX", "FALCO", "CPTFALCON", "PEACH")
+DEFAULT_SLIPPI_AI_CHARS = ("GANONDORF", "FOX", "MARTH", "FALCO")
 
 
 class SelfPlayPool:
@@ -134,12 +141,10 @@ class SelfPlayPool:
                 "anchor": False,
             }
         )
-        # Prune easiest non-anchor snapshot if pool exceeds max_size
         while len(self.entries) > self.max_size:
             candidates = [i for i, e in enumerate(self.entries) if not e.get("anchor", False)]
             if not candidates:
                 break
-            # Prefer dropping well-tested snapshots with highest win rate (easiest to beat)
             drop_i = max(candidates, key=lambda i: (self.entries[i]["ema_win"], -i))
             dropped = self.entries.pop(drop_i)
             try:
@@ -168,10 +173,10 @@ class SelfPlayPool:
                 break
 
 
-def _interleave_league_types(n_sp: int, n_sb: int, n_cpu: int) -> List[str]:
-    """Spread opponent types evenly across parallel worker waves."""
-    counts = {"selfplay": int(n_sp), "smashbot": int(n_sb), "cpu": int(n_cpu)}
-    order = ["selfplay", "smashbot", "cpu"]
+def _interleave_league_types(n_sp: int, n_sai: int, n_sb: int, n_cpu: int) -> List[str]:
+    """Spread all 4 opponent types evenly across parallel worker waves."""
+    counts = {"selfplay": int(n_sp), "slippi_ai": int(n_sai), "smashbot": int(n_sb), "cpu": int(n_cpu)}
+    order = ["selfplay", "slippi_ai", "smashbot", "cpu"]
     result: List[str] = []
     while sum(counts.values()) > 0:
         for k in order:
@@ -236,7 +241,7 @@ def ppo_update(
     clip_eps: float = 0.2,
     vf_coef: float = 0.5,
     ent_coef: float = 0.002,
-    kl_coef: float = 0.04,
+    kl_coef: float = 0.08,
     target_kl: float = 0.05,
     max_grad_norm: float = 0.5,
     temperature: float = 1.0,
@@ -371,7 +376,6 @@ def run_rl_training(args: argparse.Namespace) -> None:
     ac, ref_model, config = load_actor_critic_from_bc(bc_anchor_path, device=device)
     target_char = str(config["target_character"]).upper()
 
-    # Optional warm-start from a previous RL checkpoint (keeping bc_anchor_path as frozen KL reference)
     init_rl_path: Optional[Path] = None
     if args.init_rl is not None:
         init_rl_path = args.init_rl if args.init_rl.is_absolute() else (project_root / args.init_rl)
@@ -434,19 +438,33 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 f"episodes={total_episodes}, cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, best_score={best_score:.3f}"
             )
 
-    # Setup Self-Play Pool & SmashBot path for league mode
     sp_pool: Optional[SelfPlayPool] = None
-    smashbot_dir = (
-        args.smashbot_dir if args.smashbot_dir.is_absolute() else (project_root / args.smashbot_dir)
+    smashbot_dir = args.smashbot_dir if args.smashbot_dir.is_absolute() else (project_root / args.smashbot_dir)
+    slippi_ai_repo = args.slippi_ai_repo if args.slippi_ai_repo.is_absolute() else (project_root / args.slippi_ai_repo)
+    slippi_ai_models_dir = (
+        args.slippi_ai_models_dir
+        if args.slippi_ai_models_dir.is_absolute()
+        else (project_root / args.slippi_ai_models_dir)
     )
+    slippi_ai_chars = list(args.slippi_ai_chars) if args.slippi_ai_chars else list(DEFAULT_SLIPPI_AI_CHARS)
+
     league_schedule: List[str] = []
     if is_league:
-        n_sp, n_sb, n_cpu = [int(x) for x in args.league_mix]
-        league_schedule = _interleave_league_types(n_sp, n_sb, n_cpu)
+        if len(args.league_mix) == 3:
+            n_sp, n_sb, n_cpu = [int(x) for x in args.league_mix]
+            n_sai = 0
+        elif len(args.league_mix) == 4:
+            n_sp, n_sai, n_sb, n_cpu = [int(x) for x in args.league_mix]
+        else:
+            raise ValueError("--league-mix expects 4 ints: SP SAI SB CPU (or legacy 3 ints: SP SB CPU)")
+        league_schedule = _interleave_league_types(n_sp, n_sai, n_sb, n_cpu)
         if not league_schedule:
             raise ValueError("--league-mix must sum to >= 1")
         if n_sb > 0 and not (smashbot_dir / "esagent.py").is_file():
             raise FileNotFoundError(f"SmashBot not found at {smashbot_dir}")
+        if n_sai > 0:
+            for ch in slippi_ai_chars:
+                resolve_slippi_ai_model(slippi_ai_models_dir, ch)
         sp_pool = SelfPlayPool(
             pool_dir=ckpt_dir / "rl_pool",
             state_path=state_dir / "rl_pool.json",
@@ -454,7 +472,11 @@ def run_rl_training(args: argparse.Namespace) -> None:
         )
         sp_pool.ensure_seed("bc_ft", bc_anchor_path, anchor=True)
         if init_rl_path is not None:
-            sp_pool.ensure_seed("rl_p1", init_rl_path, anchor=True)
+            sp_pool.ensure_seed("rl_init", init_rl_path, anchor=True)
+        for seed_p in (args.seed_pool or []):
+            sp_path = seed_p if seed_p.is_absolute() else (project_root / seed_p)
+            if sp_path.is_file():
+                sp_pool.ensure_seed(sp_path.stem, sp_path, anchor=True)
 
     write_header = not csv_path.exists()
     rolling_wins: Deque[int] = deque(maxlen=16)
@@ -468,11 +490,11 @@ def run_rl_training(args: argparse.Namespace) -> None:
 
     if is_league:
         print(
-            f"RL LEAGUE PPO starting: updates={start_update}..{start_update + args.num_updates - 1}, "
-            f"workers={args.num_workers}, mix(SP/SB/CPU)={tuple(args.league_mix)}, "
+            f"RL 4-WAY LEAGUE PPO starting: updates={start_update}..{start_update + args.num_updates - 1}, "
+            f"workers={args.num_workers}, mix(SP/SAI/SB/CPU)=({n_sp},{n_sai},{n_sb},{n_cpu}), "
             f"cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, sb_diff={args.smashbot_difficulty}, "
-            f"kl_coef={args.kl_coef}, rec_bonus={args.recovery_bonus}, "
-            f"actor_lr={args.actor_lr:.1e}, critic_lr={args.critic_lr:.1e}, "
+            f"sai_chars={slippi_ai_chars}, kl_coef={args.kl_coef}, offstage_ad_pen={args.offstage_ad_penalty}, "
+            f"rec_bonus={args.recovery_bonus}, actor_lr={args.actor_lr:.1e}, critic_lr={args.critic_lr:.1e}, "
             f"value_warmup={args.value_warmup_updates}, pool_size={len(sp_pool.entries) if sp_pool else 0}"
         )
     else:
@@ -484,6 +506,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
             f"value_warmup={args.value_warmup_updates}"
         )
 
+    sai_counter = total_episodes
     for update in range(start_update, start_update + int(args.num_updates)):
         up_t0 = time.monotonic()
         cpu_level = CURRICULUM_LEVELS[curriculum_idx]
@@ -513,6 +536,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 "gamma": float(args.gamma),
                 "gae_lambda": float(args.gae_lambda),
                 "recovery_bonus": float(args.recovery_bonus),
+                "offstage_ad_penalty": float(args.offstage_ad_penalty),
                 "max_match_frames": int(args.max_match_frames),
             }
             if opp_type == "selfplay" and sp_pool is not None:
@@ -520,6 +544,12 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 task["opponent_char"] = target_char
                 task["opponent_checkpoint"] = str(opp_ckpt)
                 task["opponent_pool_id"] = pool_id
+            elif opp_type == "slippi_ai":
+                sai_char = slippi_ai_chars[sai_counter % len(slippi_ai_chars)]
+                sai_counter += 1
+                task["opponent_char"] = sai_char
+                task["slippi_ai_model"] = str(resolve_slippi_ai_model(slippi_ai_models_dir, sai_char))
+                task["slippi_ai_repo"] = str(slippi_ai_repo)
             elif opp_type == "smashbot":
                 task["opponent_char"] = "FOX"
                 task["smashbot_dir"] = str(smashbot_dir)
@@ -535,7 +565,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 futs = [pool.submit(collect_episode_worker, t) for t in wave]
                 for fut in as_completed(futs):
                     try:
-                        res = fut.result(timeout=260)
+                        res = fut.result(timeout=280)
                     except Exception as exc:
                         print(f"  [Worker error] {exc}")
                         continue
@@ -551,7 +581,6 @@ def run_rl_training(args: argparse.Namespace) -> None:
         total_frames += update_frames
         total_episodes += len(ep_stats)
 
-        # Update PFSP win-rate estimates from completed self-play matches
         if sp_pool is not None:
             for s in ep_stats:
                 if s.get("opponent_type") == "selfplay":
@@ -589,10 +618,12 @@ def run_rl_training(args: argparse.Namespace) -> None:
         avg_dt = sum(s["damage_taken"] for s in ep_stats) / n_ep
         avg_sd = sum(s["self_destructs"] for s in ep_stats) / n_ep
         avg_ad = sum(s["air_dodges_per_min"] for s in ep_stats) / n_ep
+        avg_oad = sum(s.get("offstage_ad_per_min", 0.0) for s in ep_stats) / n_ep
         avg_fr = sum(s["frames"] for s in ep_stats) / n_ep
         avg_sp = sum(s["effective_speed_x"] for s in ep_stats) / n_ep
         avg_rec = sum(s.get("recoveries", 0) for s in ep_stats) / n_ep
         sb_errs = sum(int(s.get("smashbot_errors", 0)) for s in ep_stats)
+        sai_errs = sum(int(s.get("slippi_ai_errors", 0)) for s in ep_stats)
         elapsed = round(time.monotonic() - up_t0, 1)
 
         for s in ep_stats:
@@ -601,10 +632,12 @@ def run_rl_training(args: argparse.Namespace) -> None:
             ep_score = (
                 (s["stocks_taken"] - s["stocks_lost"])
                 + 0.005 * (s["damage_dealt"] - s["damage_taken"])
-                - 0.3 * s["self_destructs"]
+                - 0.4 * s["self_destructs"]
             )
-            if is_league and s.get("opponent_type") == "smashbot":
-                ep_score += 1.5 * float(s["win"]) + 0.25 * float(s["stocks_taken"])
+            if is_league and s.get("opponent_type") == "slippi_ai":
+                ep_score += 1.5 * float(s["win"]) + 0.35 * float(s["stocks_taken"])
+            elif is_league and s.get("opponent_type") == "smashbot":
+                ep_score += 1.0 * float(s["win"]) + 0.25 * float(s["stocks_taken"])
             rolling_scores.append(ep_score)
 
         cur_score = (sum(rolling_scores) / len(rolling_scores)) + (0.0 if is_league else curriculum_idx * 4.0)
@@ -626,7 +659,6 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 },
             )
 
-        # Periodically add current policy snapshot to self-play pool
         added_pool_id: Optional[str] = None
         if (
             is_league
@@ -637,7 +669,6 @@ def run_rl_training(args: argparse.Namespace) -> None:
         ):
             added_pool_id = sp_pool.add_snapshot(update, ac, config)
 
-        # Auto-advance CPU level in curriculum mode only
         if (
             not is_league
             and not value_only
@@ -693,6 +724,9 @@ def run_rl_training(args: argparse.Namespace) -> None:
             sp_w = _subset_avg(ep_stats, "selfplay", "win")
             sp_st = _subset_avg(ep_stats, "selfplay", "stocks_taken")
             sp_sd = _subset_avg(ep_stats, "selfplay", "self_destructs")
+            sai_w = _subset_avg(ep_stats, "slippi_ai", "win")
+            sai_st = _subset_avg(ep_stats, "slippi_ai", "stocks_taken")
+            sai_sd = _subset_avg(ep_stats, "slippi_ai", "self_destructs")
             sb_w = _subset_avg(ep_stats, "smashbot", "win")
             sb_st = _subset_avg(ep_stats, "smashbot", "stocks_taken")
             sb_sd = _subset_avg(ep_stats, "smashbot", "self_destructs")
@@ -701,9 +735,13 @@ def run_rl_training(args: argparse.Namespace) -> None:
             cpu_sd = _subset_avg(ep_stats, "cpu", "self_destructs")
             row.update(
                 {
+                    "offstage_ad_per_min": round(avg_oad, 2),
                     "sp_win_rate": "" if sp_w is None else round(sp_w, 4),
                     "sp_stocks_taken": "" if sp_st is None else round(sp_st, 3),
                     "sp_sd": "" if sp_sd is None else round(sp_sd, 3),
+                    "sai_win_rate": "" if sai_w is None else round(sai_w, 4),
+                    "sai_stocks_taken": "" if sai_st is None else round(sai_st, 3),
+                    "sai_sd": "" if sai_sd is None else round(sai_sd, 3),
                     "sb_win_rate": "" if sb_w is None else round(sb_w, 4),
                     "sb_stocks_taken": "" if sb_st is None else round(sb_st, 3),
                     "sb_sd": "" if sb_sd is None else round(sb_sd, 3),
@@ -713,6 +751,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
                     "recoveries": round(avg_rec, 2),
                     "pool_size": len(sp_pool.entries) if sp_pool is not None else 0,
                     "sb_errors": sb_errs,
+                    "sai_errors": sai_errs,
                 }
             )
 
@@ -730,13 +769,14 @@ def run_rl_training(args: argparse.Namespace) -> None:
             tag += f" [+POOL:{added_pool_id}]"
         if is_league:
             sp_s = f"{sp_w*100:3.0f}%" if sp_w is not None else "--"
+            sai_s = f"{sai_w*100:3.0f}%({sai_st:.1f}st)" if (sai_w is not None and sai_st is not None) else "--"
             sb_s = f"{sb_w*100:3.0f}%({sb_st:.1f}st)" if (sb_w is not None and sb_st is not None) else "--"
             cpu_s = f"{cpu_w*100:3.0f}%" if cpu_w is not None else "--"
             print(
                 f"[LG Upd {update:3d} | {total_frames:9,d}f | {total_episodes:4d}ep] "
-                f"rew={avg_rew:+.3f} | win={avg_win*100:4.1f}% (SP:{sp_s} SB:{sb_s} CPU:{cpu_s}) | "
+                f"rew={avg_rew:+.3f} | win={avg_win*100:4.1f}% (SP:{sp_s} SAI:{sai_s} SB:{sb_s} CPU:{cpu_s}) | "
                 f"st={avg_st:.2f}-{avg_sl:.2f} | dmg={avg_dd:5.1f}/{avg_dt:5.1f} | "
-                f"sd={avg_sd:.2f} rec={avg_rec:.1f} | kl={ppo_stats['bc_kl']:.3f} | "
+                f"sd={avg_sd:.2f} ad={avg_ad:.1f}(off:{avg_oad:.1f}) | kl={ppo_stats['bc_kl']:.3f} | "
                 f"spd={avg_sp:.1f}x | {elapsed:.1f}s{tag}"
             )
         else:
@@ -750,23 +790,28 @@ def run_rl_training(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Recurrent PPO RL training (Curriculum or Mixed-Opponent League).")
+    parser = argparse.ArgumentParser(description="Recurrent PPO RL training (Curriculum or 4-Way Mixed League).")
     parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--mode", choices=["curriculum", "league"], default="curriculum")
     parser.add_argument("--bc-checkpoint", type=Path, default=Path("checkpoints/best.pt"))
     parser.add_argument("--init-rl", type=Path, default=None)
+    parser.add_argument("--seed-pool", type=Path, nargs="+", default=None)
     parser.add_argument("--resume-rl", type=Path, default=None)
     parser.add_argument("--iso-path", type=str, required=True)
     parser.add_argument("--dolphin-path", type=str, default="~/slippi-exiai/squashfs-root/AppRun")
     parser.add_argument("--num-updates", type=int, default=80)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--episodes-per-update", type=int, default=8)
-    parser.add_argument("--league-mix", type=int, nargs=3, default=[4, 2, 2], metavar=("SP", "SB", "CPU"))
+    parser.add_argument("--league-mix", type=int, nargs="+", default=[2, 2, 2, 2])
     parser.add_argument("--smashbot-dir", type=Path, default=Path("external/SmashBot"))
     parser.add_argument("--smashbot-difficulty", type=int, default=4)
+    parser.add_argument("--slippi-ai-repo", type=Path, default=Path("external/slippi-ai"))
+    parser.add_argument("--slippi-ai-models-dir", type=Path, default=Path("external/slippi-ai-models"))
+    parser.add_argument("--slippi-ai-chars", nargs="+", default=None)
     parser.add_argument("--pool-add-every", type=int, default=15)
     parser.add_argument("--pool-max-size", type=int, default=12)
     parser.add_argument("--recovery-bonus", type=float, default=0.0)
+    parser.add_argument("--offstage-ad-penalty", type=float, default=0.25)
     parser.add_argument("--start-cpu-level", type=int, default=3)
     parser.add_argument("--stages", nargs="+", default=None)
     parser.add_argument("--opponents", nargs="+", default=None)
@@ -777,12 +822,12 @@ def main() -> None:
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--ppo-epochs", type=int, default=3)
     parser.add_argument("--minibatch-chunks", type=int, default=32)
-    parser.add_argument("--actor-lr", type=float, default=3.0e-5)
+    parser.add_argument("--actor-lr", type=float, default=2.5e-5)
     parser.add_argument("--critic-lr", type=float, default=1.0e-4)
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--ent-coef", type=float, default=0.002)
-    parser.add_argument("--kl-coef", type=float, default=0.04)
+    parser.add_argument("--kl-coef", type=float, default=0.08)
     parser.add_argument("--target-kl", type=float, default=0.05)
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--value-warmup-updates", type=int, default=2)
