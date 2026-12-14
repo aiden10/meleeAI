@@ -1,22 +1,23 @@
-"""Recurrent PPO fine-tuning loop for Melee BC agents in parallel WSL2 ExiAI Dolphin instances."""
+"""Recurrent PPO RL training (Curriculum mode & Mixed-Opponent League: Self-Play + SmashBot + Lv.9 CPU)."""
 
 from __future__ import annotations
 
 import argparse
 import csv
 import gc
+import json
 import multiprocessing
+import os
 import random
 import shutil
 import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from src.rl_env import collect_episode_worker
 from src.rl_model import (
@@ -50,9 +51,134 @@ RL_METRICS_HEADER = [
     "elapsed_sec",
 ]
 
+RL_LEAGUE_METRICS_HEADER = RL_METRICS_HEADER + [
+    "sp_win_rate",
+    "sp_stocks_taken",
+    "sp_sd",
+    "sb_win_rate",
+    "sb_stocks_taken",
+    "sb_sd",
+    "cpu_win_rate",
+    "cpu_stocks_taken",
+    "cpu_sd",
+    "recoveries",
+    "pool_size",
+    "sb_errors",
+]
+
 CURRICULUM_LEVELS = (3, 5, 7, 9)
 DEFAULT_STAGES = ("BATTLEFIELD", "FINAL_DESTINATION", "YOSHIS_STORY", "DREAM_LAND_64", "POKEMON_STADIUM")
-DEFAULT_OPPONENTS = ("MARTH", "FOX", "FALCO", "CPTFALCON")
+DEFAULT_OPPONENTS = ("MARTH", "FOX", "FALCO", "CPTFALCON", "PEACH")
+
+
+class SelfPlayPool:
+    """Prioritized Fictitious Self-Play (PFSP) opponent checkpoint pool persisted in state/rl_pool.json."""
+
+    def __init__(self, pool_dir: Path, state_path: Path, max_size: int = 12) -> None:
+        self.pool_dir = pool_dir
+        self.state_path = state_path
+        self.max_size = int(max_size)
+        self.pool_dir.mkdir(parents=True, exist_ok=True)
+        self.entries: List[Dict[str, Any]] = []
+        self.next_id = 0
+        if self.state_path.is_file():
+            self._load()
+
+    def _load(self) -> None:
+        data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.next_id = int(data.get("next_id", 0))
+        valid: List[Dict[str, Any]] = []
+        for e in data.get("entries", []):
+            p = Path(e["path"])
+            if p.is_file():
+                valid.append(e)
+        self.entries = valid
+
+    def save(self) -> None:
+        payload = {"next_id": self.next_id, "entries": self.entries}
+        tmp = self.state_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, self.state_path)
+
+    def ensure_seed(self, label: str, src_ckpt: Path, anchor: bool = True) -> None:
+        if any(e.get("label") == label for e in self.entries):
+            return
+        pool_id = f"pool_{self.next_id:03d}_{label}"
+        self.next_id += 1
+        dst = self.pool_dir / f"{pool_id}.pt"
+        shutil.copy2(src_ckpt, dst)
+        self.entries.append(
+            {
+                "id": pool_id,
+                "label": label,
+                "path": str(dst.resolve()),
+                "ema_win": 0.5,
+                "games": 0,
+                "anchor": bool(anchor),
+            }
+        )
+        self.save()
+
+    def add_snapshot(self, update: int, ac: MeleeActorCritic, config: Dict[str, Any]) -> str:
+        pool_id = f"pool_{self.next_id:03d}_upd{update:03d}"
+        self.next_id += 1
+        dst = self.pool_dir / f"{pool_id}.pt"
+        save_rl_checkpoint(dst, ac, optimizer=None, config=config, extra={"update": update})
+        self.entries.append(
+            {
+                "id": pool_id,
+                "label": f"upd{update:03d}",
+                "path": str(dst.resolve()),
+                "ema_win": 0.5,
+                "games": 0,
+                "anchor": False,
+            }
+        )
+        # Prune easiest non-anchor snapshot if pool exceeds max_size
+        while len(self.entries) > self.max_size:
+            candidates = [i for i, e in enumerate(self.entries) if not e.get("anchor", False)]
+            if not candidates:
+                break
+            # Prefer dropping well-tested snapshots with highest win rate (easiest to beat)
+            drop_i = max(candidates, key=lambda i: (self.entries[i]["ema_win"], -i))
+            dropped = self.entries.pop(drop_i)
+            try:
+                Path(dropped["path"]).unlink(missing_ok=True)
+            except Exception:
+                pass
+        self.save()
+        return pool_id
+
+    def sample(self, latest_weights: Path, latest_prob: float = 0.25) -> Tuple[str, Path]:
+        if not self.entries or random.random() < latest_prob:
+            return "self_latest", latest_weights
+        weights = [(1.0 - float(e["ema_win"])) ** 2 + 0.15 for e in self.entries]
+        chosen = random.choices(self.entries, weights=weights, k=1)[0]
+        return str(chosen["id"]), Path(chosen["path"])
+
+    def record_result(self, pool_id: Optional[str], won: int) -> None:
+        if not pool_id or pool_id == "self_latest":
+            return
+        for e in self.entries:
+            if e["id"] == pool_id:
+                e["games"] = int(e.get("games", 0)) + 1
+                g = e["games"]
+                alpha = 0.25 if g > 4 else (1.0 / g)
+                e["ema_win"] = round((1.0 - alpha) * float(e["ema_win"]) + alpha * float(won), 4)
+                break
+
+
+def _interleave_league_types(n_sp: int, n_sb: int, n_cpu: int) -> List[str]:
+    """Spread opponent types evenly across parallel worker waves."""
+    counts = {"selfplay": int(n_sp), "smashbot": int(n_sb), "cpu": int(n_cpu)}
+    order = ["selfplay", "smashbot", "cpu"]
+    result: List[str] = []
+    while sum(counts.values()) > 0:
+        for k in order:
+            if counts[k] > 0:
+                result.append(k)
+                counts[k] -= 1
+    return result
 
 
 def _refresh_dashboard(project_root: Path) -> None:
@@ -83,7 +209,6 @@ def _collate_chunks(chunks: List[Dict[str, np.ndarray]], indices: List[int], dev
         "main": torch.from_numpy(np.stack([c["act_main"] for c in sel], axis=0)).to(device=device, dtype=torch.long),
         "cstick": torch.from_numpy(np.stack([c["act_cstick"] for c in sel], axis=0)).to(device=device, dtype=torch.long),
     }
-    # hx_init stored as (num_layers, hidden_dim) -> stack to (num_layers, B, hidden_dim)
     hx_init = torch.from_numpy(np.stack([c["hx_init"] for c in sel], axis=1)).to(device=device, dtype=torch.float32)
     ref_hx_init = torch.from_numpy(np.stack([c["ref_hx_init"] for c in sel], axis=1)).to(device=device, dtype=torch.float32)
     return {
@@ -117,7 +242,6 @@ def ppo_update(
     temperature: float = 1.0,
 ) -> Dict[str, float]:
     """Run Recurrent PPO mini-batch updates with deterministic actor eval() mode (no dropout ratio corruption)."""
-    # Keep actor in eval() mode so dropout & prev_action span dropout don't distort PPO importance ratios
     ac.actor.eval()
     ac.value_head.train()
 
@@ -126,7 +250,6 @@ def ppo_update(
     for p in ac.value_head.parameters():
         p.requires_grad_(True)
 
-    # Global advantage normalization across all valid frames in the rollout
     all_adv = np.concatenate([c["advantages"][c["valid_mask"]] for c in chunks])
     adv_mean = float(all_adv.mean()) if len(all_adv) > 0 else 0.0
     adv_std = float(all_adv.std()) + 1e-8 if len(all_adv) > 0 else 1.0
@@ -159,7 +282,6 @@ def ppo_update(
             m_f = mask.to(dtype=torch.float32)
             m_sum = m_f.sum().clamp_min(1.0)
 
-            # Value loss (clipped to stabilize critic)
             v_pred = values
             v_clipped = mb["old_values"] + (v_pred - mb["old_values"]).clamp(-clip_eps, clip_eps)
             vf_loss_1 = (v_pred - mb["returns"]).pow(2)
@@ -181,7 +303,6 @@ def ppo_update(
 
                 ent_mean = (entropy * m_f).sum() / m_sum
 
-                # Exact KL divergence against frozen BC reference model
                 ref_logits = forward_bc_reference_logits(
                     ref_model, mb["obs"], mb["actions"]["btn_vec"], mb["ref_hx_init"], temperature=temperature
                 )
@@ -226,6 +347,13 @@ def ppo_update(
     }
 
 
+def _subset_avg(stats_list: List[Dict[str, Any]], opp_type: str, key: str) -> Optional[float]:
+    sub = [s[key] for s in stats_list if s.get("opponent_type") == opp_type and key in s]
+    if not sub:
+        return None
+    return float(sum(sub) / len(sub))
+
+
 def run_rl_training(args: argparse.Namespace) -> None:
     project_root = Path(args.project_root).resolve()
     ckpt_dir = project_root / "checkpoints"
@@ -233,12 +361,27 @@ def run_rl_training(args: argparse.Namespace) -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
 
+    is_league = str(args.mode).lower() == "league"
     device = torch.device("cpu")
+
     bc_anchor_path = args.bc_checkpoint if args.bc_checkpoint.is_absolute() else (project_root / args.bc_checkpoint)
     if not bc_anchor_path.is_file():
-        raise FileNotFoundError(f"BC checkpoint not found: {bc_anchor_path}")
+        raise FileNotFoundError(f"BC anchor checkpoint not found: {bc_anchor_path}")
 
     ac, ref_model, config = load_actor_critic_from_bc(bc_anchor_path, device=device)
+    target_char = str(config["target_character"]).upper()
+
+    # Optional warm-start from a previous RL checkpoint (keeping bc_anchor_path as frozen KL reference)
+    init_rl_path: Optional[Path] = None
+    if args.init_rl is not None:
+        init_rl_path = args.init_rl if args.init_rl.is_absolute() else (project_root / args.init_rl)
+        if not init_rl_path.is_file():
+            raise FileNotFoundError(f"Init RL checkpoint not found: {init_rl_path}")
+        i_ckpt = torch.load(init_rl_path, map_location=device, weights_only=False)
+        ac.actor.load_state_dict(i_ckpt["model_state_dict"])
+        if "value_head_state_dict" in i_ckpt:
+            ac.value_head.load_state_dict(i_ckpt["value_head_state_dict"])
+        print(f"Initialized trainable Actor+Critic from {init_rl_path.name} (BC KL anchor: {bc_anchor_path.name})")
 
     optimizer = torch.optim.AdamW(
         [
@@ -255,10 +398,21 @@ def run_rl_training(args: argparse.Namespace) -> None:
         curriculum_idx = CURRICULUM_LEVELS.index(args.start_cpu_level)
     best_score = -1e9
 
-    rl_latest = ckpt_dir / "rl_latest.pt"
-    rl_best = ckpt_dir / "rl_best.pt"
-    rollout_weights = ckpt_dir / "_rl_rollout_weights.pt"
-    ref_weights_file = ckpt_dir / "_rl_bc_anchor.pt"
+    if is_league:
+        rl_latest = ckpt_dir / "rl_league_latest.pt"
+        rl_best = ckpt_dir / "rl_league_best.pt"
+        rollout_weights = ckpt_dir / "_rl_league_rollout.pt"
+        ref_weights_file = ckpt_dir / "_rl_league_bc_anchor.pt"
+        csv_path = state_dir / "rl_league_metrics.csv"
+        csv_header = RL_LEAGUE_METRICS_HEADER
+    else:
+        rl_latest = ckpt_dir / "rl_latest.pt"
+        rl_best = ckpt_dir / "rl_best.pt"
+        rollout_weights = ckpt_dir / "_rl_rollout_weights.pt"
+        ref_weights_file = ckpt_dir / "_rl_bc_anchor.pt"
+        csv_path = state_dir / "rl_metrics.csv"
+        csv_header = RL_METRICS_HEADER
+
     shutil.copy2(bc_anchor_path, ref_weights_file)
 
     if args.resume_rl is not None:
@@ -276,69 +430,112 @@ def run_rl_training(args: argparse.Namespace) -> None:
             curriculum_idx = int(r_ckpt.get("curriculum_idx", curriculum_idx))
             best_score = float(r_ckpt.get("best_score", best_score))
             print(
-                f"Resumed RL from {res_p.name}: update={start_update}, frames={total_frames:,}, "
+                f"Resumed RL ({args.mode}) from {res_p.name}: update={start_update}, frames={total_frames:,}, "
                 f"episodes={total_episodes}, cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, best_score={best_score:.3f}"
             )
 
-    csv_path = state_dir / "rl_metrics.csv"
-    write_header = not csv_path.exists()
+    # Setup Self-Play Pool & SmashBot path for league mode
+    sp_pool: Optional[SelfPlayPool] = None
+    smashbot_dir = (
+        args.smashbot_dir if args.smashbot_dir.is_absolute() else (project_root / args.smashbot_dir)
+    )
+    league_schedule: List[str] = []
+    if is_league:
+        n_sp, n_sb, n_cpu = [int(x) for x in args.league_mix]
+        league_schedule = _interleave_league_types(n_sp, n_sb, n_cpu)
+        if not league_schedule:
+            raise ValueError("--league-mix must sum to >= 1")
+        if n_sb > 0 and not (smashbot_dir / "esagent.py").is_file():
+            raise FileNotFoundError(f"SmashBot not found at {smashbot_dir}")
+        sp_pool = SelfPlayPool(
+            pool_dir=ckpt_dir / "rl_pool",
+            state_path=state_dir / "rl_pool.json",
+            max_size=int(args.pool_max_size),
+        )
+        sp_pool.ensure_seed("bc_ft", bc_anchor_path, anchor=True)
+        if init_rl_path is not None:
+            sp_pool.ensure_seed("rl_p1", init_rl_path, anchor=True)
 
+    write_header = not csv_path.exists()
     rolling_wins: Deque[int] = deque(maxlen=16)
     rolling_sds: Deque[int] = deque(maxlen=16)
-    rolling_scores: Deque[float] = deque(maxlen=16)
+    rolling_scores: Deque[float] = deque(maxlen=24 if is_league else 16)
 
     mp_ctx = multiprocessing.get_context("spawn")
     stages = list(args.stages) if args.stages else list(DEFAULT_STAGES)
     opponents = list(args.opponents) if args.opponents else list(DEFAULT_OPPONENTS)
+    eps_per_update = len(league_schedule) if is_league else int(args.episodes_per_update)
 
-    print(
-        f"RL PPO starting from {bc_anchor_path.name}: updates={start_update}..{start_update + args.num_updates - 1}, "
-        f"workers={args.num_workers}, eps/update={args.episodes_per_update}, "
-        f"cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, kl_coef={args.kl_coef}, "
-        f"actor_lr={args.actor_lr:.1e}, critic_lr={args.critic_lr:.1e}, "
-        f"value_warmup={args.value_warmup_updates}"
-    )
+    if is_league:
+        print(
+            f"RL LEAGUE PPO starting: updates={start_update}..{start_update + args.num_updates - 1}, "
+            f"workers={args.num_workers}, mix(SP/SB/CPU)={tuple(args.league_mix)}, "
+            f"cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, sb_diff={args.smashbot_difficulty}, "
+            f"kl_coef={args.kl_coef}, rec_bonus={args.recovery_bonus}, "
+            f"actor_lr={args.actor_lr:.1e}, critic_lr={args.critic_lr:.1e}, "
+            f"value_warmup={args.value_warmup_updates}, pool_size={len(sp_pool.entries) if sp_pool else 0}"
+        )
+    else:
+        print(
+            f"RL PPO starting from {bc_anchor_path.name}: updates={start_update}..{start_update + args.num_updates - 1}, "
+            f"workers={args.num_workers}, eps/update={eps_per_update}, "
+            f"cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, kl_coef={args.kl_coef}, "
+            f"actor_lr={args.actor_lr:.1e}, critic_lr={args.critic_lr:.1e}, "
+            f"value_warmup={args.value_warmup_updates}"
+        )
 
     for update in range(start_update, start_update + int(args.num_updates)):
         up_t0 = time.monotonic()
         cpu_level = CURRICULUM_LEVELS[curriculum_idx]
         value_only = update <= int(args.value_warmup_updates)
 
-        # Save snapshot for worker processes
         save_rl_checkpoint(rollout_weights, ac, optimizer=None, config=config)
 
         tasks: List[Dict[str, Any]] = []
-        for ep_i in range(int(args.episodes_per_update)):
+        for ep_i in range(eps_per_update):
             g_ep = total_episodes + ep_i
-            tasks.append(
-                {
-                    "weights_path": str(rollout_weights),
-                    "ref_weights_path": str(ref_weights_file),
-                    "iso_path": str(args.iso_path),
-                    "dolphin_path": str(args.dolphin_path),
-                    "stage": stages[g_ep % len(stages)],
-                    "opponent_char": opponents[(g_ep // len(stages)) % len(opponents)],
-                    "cpu_level": cpu_level,
-                    "slippi_port": 51441 + (ep_i % int(args.num_workers)) * 4 + (update % 2) * 2,
-                    "temperature": float(args.temperature),
-                    "chunk_len": int(args.chunk_len),
-                    "gamma": float(args.gamma),
-                    "gae_lambda": float(args.gae_lambda),
-                    "max_match_frames": int(args.max_match_frames),
-                }
-            )
+            stage_name = stages[g_ep % len(stages)]
+            opp_type = league_schedule[ep_i] if is_league else "cpu"
+
+            task: Dict[str, Any] = {
+                "weights_path": str(rollout_weights),
+                "ref_weights_path": str(ref_weights_file),
+                "iso_path": str(args.iso_path),
+                "dolphin_path": str(args.dolphin_path),
+                "stage": stage_name,
+                "opponent_type": opp_type,
+                "opponent_char": opponents[(g_ep // len(stages)) % len(opponents)],
+                "cpu_level": cpu_level,
+                "slippi_port": 51441 + (ep_i % int(args.num_workers)) * 4 + (update % 2) * 2,
+                "temperature": float(args.temperature),
+                "opponent_temperature": float(args.opponent_temperature),
+                "chunk_len": int(args.chunk_len),
+                "gamma": float(args.gamma),
+                "gae_lambda": float(args.gae_lambda),
+                "recovery_bonus": float(args.recovery_bonus),
+                "max_match_frames": int(args.max_match_frames),
+            }
+            if opp_type == "selfplay" and sp_pool is not None:
+                pool_id, opp_ckpt = sp_pool.sample(rollout_weights, latest_prob=0.25)
+                task["opponent_char"] = target_char
+                task["opponent_checkpoint"] = str(opp_ckpt)
+                task["opponent_pool_id"] = pool_id
+            elif opp_type == "smashbot":
+                task["opponent_char"] = "FOX"
+                task["smashbot_dir"] = str(smashbot_dir)
+                task["smashbot_difficulty"] = int(args.smashbot_difficulty)
+            tasks.append(task)
 
         all_chunks: List[Dict[str, np.ndarray]] = []
         ep_stats: List[Dict[str, Any]] = []
 
-        # Collect episodes in parallel waves so port collisions never occur
         with ProcessPoolExecutor(max_workers=int(args.num_workers), mp_context=mp_ctx) as pool:
             for wave_start in range(0, len(tasks), int(args.num_workers)):
                 wave = tasks[wave_start : wave_start + int(args.num_workers)]
                 futs = [pool.submit(collect_episode_worker, t) for t in wave]
                 for fut in as_completed(futs):
                     try:
-                        res = fut.result(timeout=240)
+                        res = fut.result(timeout=260)
                     except Exception as exc:
                         print(f"  [Worker error] {exc}")
                         continue
@@ -354,7 +551,13 @@ def run_rl_training(args: argparse.Namespace) -> None:
         total_frames += update_frames
         total_episodes += len(ep_stats)
 
-        # Learner update with multi-threaded CPU BLAS
+        # Update PFSP win-rate estimates from completed self-play matches
+        if sp_pool is not None:
+            for s in ep_stats:
+                if s.get("opponent_type") == "selfplay":
+                    sp_pool.record_result(s.get("opponent_pool_id"), int(s["win"]))
+            sp_pool.save()
+
         torch.set_num_threads(int(args.learner_threads))
         ppo_stats = ppo_update(
             ac=ac,
@@ -388,16 +591,23 @@ def run_rl_training(args: argparse.Namespace) -> None:
         avg_ad = sum(s["air_dodges_per_min"] for s in ep_stats) / n_ep
         avg_fr = sum(s["frames"] for s in ep_stats) / n_ep
         avg_sp = sum(s["effective_speed_x"] for s in ep_stats) / n_ep
+        avg_rec = sum(s.get("recoveries", 0) for s in ep_stats) / n_ep
+        sb_errs = sum(int(s.get("smashbot_errors", 0)) for s in ep_stats)
         elapsed = round(time.monotonic() - up_t0, 1)
 
         for s in ep_stats:
             rolling_wins.append(int(s["win"]))
             rolling_sds.append(int(s["self_destructs"]))
-            ep_score = (s["stocks_taken"] - s["stocks_lost"]) + 0.005 * (s["damage_dealt"] - s["damage_taken"]) - 0.3 * s["self_destructs"]
+            ep_score = (
+                (s["stocks_taken"] - s["stocks_lost"])
+                + 0.005 * (s["damage_dealt"] - s["damage_taken"])
+                - 0.3 * s["self_destructs"]
+            )
+            if is_league and s.get("opponent_type") == "smashbot":
+                ep_score += 1.5 * float(s["win"]) + 0.25 * float(s["stocks_taken"])
             rolling_scores.append(ep_score)
 
-        # Checkpoint selection based on rolling gameplay score + curriculum tier bonus
-        cur_score = (sum(rolling_scores) / len(rolling_scores)) + curriculum_idx * 4.0
+        cur_score = (sum(rolling_scores) / len(rolling_scores)) + (0.0 if is_league else curriculum_idx * 4.0)
         improved = (not value_only) and (cur_score > best_score)
         if improved:
             best_score = cur_score
@@ -411,13 +621,26 @@ def run_rl_training(args: argparse.Namespace) -> None:
                     "total_frames": total_frames,
                     "total_episodes": total_episodes,
                     "cpu_level": cpu_level,
+                    "mode": args.mode,
                     "best_score": best_score,
                 },
             )
 
-        # Auto-advance CPU level when rolling 16-match win rate >= 65% and SDs <= 1.0
+        # Periodically add current policy snapshot to self-play pool
+        added_pool_id: Optional[str] = None
         if (
-            not value_only
+            is_league
+            and sp_pool is not None
+            and not value_only
+            and int(args.pool_add_every) > 0
+            and (update % int(args.pool_add_every) == 0)
+        ):
+            added_pool_id = sp_pool.add_snapshot(update, ac, config)
+
+        # Auto-advance CPU level in curriculum mode only
+        if (
+            not is_league
+            and not value_only
             and len(rolling_wins) >= 16
             and (sum(rolling_wins) / len(rolling_wins)) >= 0.65
             and (sum(rolling_sds) / len(rolling_sds)) <= 1.0
@@ -439,11 +662,12 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 "total_frames": total_frames,
                 "total_episodes": total_episodes,
                 "curriculum_idx": curriculum_idx,
+                "mode": args.mode,
                 "best_score": best_score,
             },
         )
 
-        row = {
+        row: Dict[str, Any] = {
             "step": total_frames,
             "episode": total_episodes,
             "update": update,
@@ -465,8 +689,35 @@ def run_rl_training(args: argparse.Namespace) -> None:
             "bc_kl": round(ppo_stats["bc_kl"], 4),
             "elapsed_sec": elapsed,
         }
+        if is_league:
+            sp_w = _subset_avg(ep_stats, "selfplay", "win")
+            sp_st = _subset_avg(ep_stats, "selfplay", "stocks_taken")
+            sp_sd = _subset_avg(ep_stats, "selfplay", "self_destructs")
+            sb_w = _subset_avg(ep_stats, "smashbot", "win")
+            sb_st = _subset_avg(ep_stats, "smashbot", "stocks_taken")
+            sb_sd = _subset_avg(ep_stats, "smashbot", "self_destructs")
+            cpu_w = _subset_avg(ep_stats, "cpu", "win")
+            cpu_st = _subset_avg(ep_stats, "cpu", "stocks_taken")
+            cpu_sd = _subset_avg(ep_stats, "cpu", "self_destructs")
+            row.update(
+                {
+                    "sp_win_rate": "" if sp_w is None else round(sp_w, 4),
+                    "sp_stocks_taken": "" if sp_st is None else round(sp_st, 3),
+                    "sp_sd": "" if sp_sd is None else round(sp_sd, 3),
+                    "sb_win_rate": "" if sb_w is None else round(sb_w, 4),
+                    "sb_stocks_taken": "" if sb_st is None else round(sb_st, 3),
+                    "sb_sd": "" if sb_sd is None else round(sb_sd, 3),
+                    "cpu_win_rate": "" if cpu_w is None else round(cpu_w, 4),
+                    "cpu_stocks_taken": "" if cpu_st is None else round(cpu_st, 3),
+                    "cpu_sd": "" if cpu_sd is None else round(cpu_sd, 3),
+                    "recoveries": round(avg_rec, 2),
+                    "pool_size": len(sp_pool.entries) if sp_pool is not None else 0,
+                    "sb_errors": sb_errs,
+                }
+            )
+
         with open(csv_path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=RL_METRICS_HEADER)
+            writer = csv.DictWriter(f, fieldnames=csv_header)
             if write_header:
                 writer.writeheader()
                 write_header = False
@@ -475,29 +726,52 @@ def run_rl_training(args: argparse.Namespace) -> None:
         _refresh_dashboard(project_root)
 
         tag = " [VF-WARMUP]" if value_only else (" *BEST*" if improved else "")
-        print(
-            f"[RL Upd {update:3d} | Lv.{cpu_level} | {total_frames:8,d}f | {total_episodes:4d}ep] "
-            f"rew={avg_rew:+.3f} | win={avg_win*100:4.1f}% | st={avg_st:.2f}-{avg_sl:.2f} | "
-            f"dmg={avg_dd:5.1f}/{avg_dt:5.1f} | sd={avg_sd:.2f} | ad/m={avg_ad:.1f} | "
-            f"vf={ppo_stats['value_loss']:.3f} | bc_kl={ppo_stats['bc_kl']:.3f} | "
-            f"spd={avg_sp:.1f}x | {elapsed:.1f}s{tag}"
-        )
+        if added_pool_id:
+            tag += f" [+POOL:{added_pool_id}]"
+        if is_league:
+            sp_s = f"{sp_w*100:3.0f}%" if sp_w is not None else "--"
+            sb_s = f"{sb_w*100:3.0f}%({sb_st:.1f}st)" if (sb_w is not None and sb_st is not None) else "--"
+            cpu_s = f"{cpu_w*100:3.0f}%" if cpu_w is not None else "--"
+            print(
+                f"[LG Upd {update:3d} | {total_frames:9,d}f | {total_episodes:4d}ep] "
+                f"rew={avg_rew:+.3f} | win={avg_win*100:4.1f}% (SP:{sp_s} SB:{sb_s} CPU:{cpu_s}) | "
+                f"st={avg_st:.2f}-{avg_sl:.2f} | dmg={avg_dd:5.1f}/{avg_dt:5.1f} | "
+                f"sd={avg_sd:.2f} rec={avg_rec:.1f} | kl={ppo_stats['bc_kl']:.3f} | "
+                f"spd={avg_sp:.1f}x | {elapsed:.1f}s{tag}"
+            )
+        else:
+            print(
+                f"[RL Upd {update:3d} | Lv.{cpu_level} | {total_frames:8,d}f | {total_episodes:4d}ep] "
+                f"rew={avg_rew:+.3f} | win={avg_win*100:4.1f}% | st={avg_st:.2f}-{avg_sl:.2f} | "
+                f"dmg={avg_dd:5.1f}/{avg_dt:5.1f} | sd={avg_sd:.2f} | ad/m={avg_ad:.1f} | "
+                f"vf={ppo_stats['value_loss']:.3f} | bc_kl={ppo_stats['bc_kl']:.3f} | "
+                f"spd={avg_sp:.1f}x | {elapsed:.1f}s{tag}"
+            )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Recurrent PPO RL fine-tuning for Melee BC agent.")
+    parser = argparse.ArgumentParser(description="Recurrent PPO RL training (Curriculum or Mixed-Opponent League).")
     parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--mode", choices=["curriculum", "league"], default="curriculum")
     parser.add_argument("--bc-checkpoint", type=Path, default=Path("checkpoints/best.pt"))
+    parser.add_argument("--init-rl", type=Path, default=None)
     parser.add_argument("--resume-rl", type=Path, default=None)
     parser.add_argument("--iso-path", type=str, required=True)
     parser.add_argument("--dolphin-path", type=str, default="~/slippi-exiai/squashfs-root/AppRun")
     parser.add_argument("--num-updates", type=int, default=80)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--episodes-per-update", type=int, default=8)
+    parser.add_argument("--league-mix", type=int, nargs=3, default=[4, 2, 2], metavar=("SP", "SB", "CPU"))
+    parser.add_argument("--smashbot-dir", type=Path, default=Path("external/SmashBot"))
+    parser.add_argument("--smashbot-difficulty", type=int, default=4)
+    parser.add_argument("--pool-add-every", type=int, default=15)
+    parser.add_argument("--pool-max-size", type=int, default=12)
+    parser.add_argument("--recovery-bonus", type=float, default=0.0)
     parser.add_argument("--start-cpu-level", type=int, default=3)
     parser.add_argument("--stages", nargs="+", default=None)
     parser.add_argument("--opponents", nargs="+", default=None)
     parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--opponent-temperature", type=float, default=1.0)
     parser.add_argument("--chunk-len", type=int, default=128)
     parser.add_argument("--gamma", type=float, default=0.997)
     parser.add_argument("--gae-lambda", type=float, default=0.95)

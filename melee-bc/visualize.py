@@ -96,6 +96,7 @@ def collect_data(state_dir: Path) -> Dict[str, Any]:
         "full_runs": full_runs,
         "benchmarks": _read_benchmarks(state_dir),
         "rl": _read_csv(state_dir / "rl_metrics.csv"),
+        "rl_league": _read_csv(state_dir / "rl_league_metrics.csv"),
     }
 
 
@@ -497,13 +498,24 @@ function drawHorizBars(elId, rows, pairSpecs) {
   });
 
   const rlLast = DATA.rl.length ? DATA.rl[DATA.rl.length - 1] : null;
+  const lgLast = DATA.rl_league && DATA.rl_league.length ? DATA.rl_league[DATA.rl_league.length - 1] : null;
   const items = [
     { lbl: "Lowest validation loss", val: bestLoss != null ? bestLoss.toFixed(4) : "—", ctx: bestLossMeta, cls: "signal" },
     { lbl: "Peak button macro F1", val: bestF1 != null ? (bestF1 * 100).toFixed(1) + "%" : "—", ctx: bestF1Meta },
     { lbl: "Best avg damage vs. CPU", val: bestDmg != null ? bestDmg.toFixed(1) : "—", ctx: bestDmgMeta },
     { lbl: "Best avg stocks vs. CPU", val: bestStocks != null ? bestStocks.toFixed(2) : "—", ctx: bestStocksMeta },
-    { lbl: "Reinforcement learning", val: rlLast ? `Step ${rlLast.step ?? rlLast.episode ?? DATA.rl.length}` : "Not started", ctx: rlLast ? `win rate ${((rlLast.win_rate || 0)*100).toFixed(0)}%` : "awaiting state/rl_metrics.csv" },
+    { lbl: "Curriculum RL (Phase 1)", val: rlLast ? `Upd ${rlLast.update ?? DATA.rl.length}` : "Not started", ctx: rlLast ? `${((rlLast.step || 0)/1e6).toFixed(2)}M frames · Lv.${rlLast.cpu_level ?? "?"} win ${((rlLast.win_rate || 0)*100).toFixed(0)}%` : "awaiting state/rl_metrics.csv" },
   ];
+  if (lgLast) {
+    const spW = lgLast.sp_win_rate != null ? `SP ${(lgLast.sp_win_rate*100).toFixed(0)}%` : "";
+    const sbW = lgLast.sb_win_rate != null ? `SB ${(lgLast.sb_win_rate*100).toFixed(0)}%` : "";
+    const cpuW = lgLast.cpu_win_rate != null ? `CPU ${(lgLast.cpu_win_rate*100).toFixed(0)}%` : "";
+    items.push({
+      lbl: "League RL (Phase 2)",
+      val: `Upd ${lgLast.update ?? DATA.rl_league.length}`,
+      ctx: `${((lgLast.step || 0)/1e6).toFixed(2)}M frames · ${[spW, sbW, cpuW].filter(Boolean).join(" · ")}`,
+    });
+  }
   document.getElementById("summary-list").innerHTML = items.map(it =>
     `<li><span class="lbl">${it.lbl}</span><span class="val-wrap"><span class="val ${it.cls || ""}">${it.val}</span><span class="ctx">${it.ctx}</span></span></li>`
   ).join("");
@@ -591,75 +603,142 @@ function drawHorizBars(elId, rows, pairSpecs) {
 
 // --- RL ---
 (function buildRL() {
-  const rl = DATA.rl;
+  const rl = DATA.rl || [];
+  const lg = DATA.rl_league || [];
   const host = document.getElementById("rl-host");
-  if (!rl.length) {
+  if (!rl.length && !lg.length) {
     host.innerHTML = `<div class="figure">
       <h2>Reinforcement Learning Telemetry</h2>
       <div class="empty">
-        No <code>state/rl_metrics.csv</code> exists yet. Once PPO/RL training logs rows with columns
-        <code>step,episode,reward,win_rate,stocks_taken,stocks_lost,damage_dealt,damage_taken,self_destructs,policy_loss,value_loss,entropy,kl_div</code>,
-        re-run <code>python visualize.py</code> to render return, win-rate, combat/SD, and PPO stability curves here.
+        No <code>state/rl_metrics.csv</code> exists yet. Once PPO/RL training logs rows, re-run <code>python visualize.py</code>.
       </div>
     </div>`;
     return;
   }
 
-  host.innerHTML = `
-    <div class="row">
-      <div class="figure">
-        <h2>Mean Return &amp; Win Rate</h2>
-        <p class="caption">Primary RL progress signal over training updates</p>
-        <div class="chart" id="c-rl-ret"></div>
+  let html = "";
+  if (lg.length) {
+    html += `
+    <div style="margin-bottom:28px;">
+      <div class="row">
+        <div class="figure">
+          <h2>League Win Rate by Opponent</h2>
+          <p class="caption">Phase 2 mixed updates: Self-Play pool, SmashBot Fox (diff 4), and rotated Lv.9 CPUs</p>
+          <div class="chart" id="c-lg-win"></div>
+        </div>
+        <div class="figure">
+          <h2>League Stocks, SmashBot Progress &amp; Self-Destructs</h2>
+          <p class="caption">Overall stocks taken/lost, stocks taken vs. SmashBot Fox, and SD rate</p>
+          <div class="chart" id="c-lg-stocks"></div>
+        </div>
       </div>
-      <div class="figure">
-        <h2>Stocks Taken, Lost &amp; Self-Destructs</h2>
-        <p class="caption">Tracks offstage recovery improvement and stock conversion</p>
-        <div class="chart" id="c-rl-stocks"></div>
-      </div>
-    </div>
-    <div class="row">
-      <div class="figure">
-        <h2>Damage Dealt vs. Damage Taken</h2>
-        <p class="caption">Neutral exchange efficiency per match</p>
-        <div class="chart" id="c-rl-dmg"></div>
-      </div>
-      <div class="figure">
-        <h2>PPO Diagnostics</h2>
-        <p class="caption">Policy loss, value loss, entropy, and KL divergence</p>
-        <div class="chart" id="c-rl-ppo"></div>
+      <div class="row">
+        <div class="figure">
+          <h2>League Mean Return &amp; Damage Exchange</h2>
+          <p class="caption">Episode return (left/signal) and hit-induced offstage recoveries</p>
+          <div class="chart" id="c-lg-ret"></div>
+        </div>
+        <div class="figure">
+          <h2>League PPO &amp; BC Anchor Stability</h2>
+          <p class="caption">BC KL divergence, entropy, value loss, and policy loss</p>
+          <div class="chart" id="c-lg-ppo"></div>
+        </div>
       </div>
     </div>`;
+  }
+  if (rl.length) {
+    html += `
+    <div style="${lg.length ? "padding-top:24px;border-top:1px solid var(--rule);" : ""}">
+      <div class="row">
+        <div class="figure">
+          <h2>Phase 1 Curriculum · Mean Return &amp; Win Rate</h2>
+          <p class="caption">Lv.3 → Lv.5 → Lv.7 CPU curriculum (10.09M frames, 100 updates)</p>
+          <div class="chart" id="c-rl-ret"></div>
+        </div>
+        <div class="figure">
+          <h2>Phase 1 Curriculum · Stocks &amp; Self-Destructs</h2>
+          <p class="caption">Tracks offstage recovery improvement and stock conversion</p>
+          <div class="chart" id="c-rl-stocks"></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="figure">
+          <h2>Phase 1 Curriculum · Damage Dealt vs. Taken</h2>
+          <p class="caption">Neutral exchange efficiency per match</p>
+          <div class="chart" id="c-rl-dmg"></div>
+        </div>
+        <div class="figure">
+          <h2>Phase 1 Curriculum · PPO Diagnostics</h2>
+          <p class="caption">Policy loss, value loss, entropy, and KL divergence</p>
+          <div class="chart" id="c-rl-ppo"></div>
+        </div>
+      </div>
+    </div>`;
+  }
+  host.innerHTML = html;
 
-  const xKey = rl[0].step != null ? "step" : (rl[0].episode != null ? "episode" : "update");
-  const mk = (k, label, short, color, dashed = false) => ({
+  const mkFrom = (rows, xKey, k, label, short, color, dashed = false) => ({
     label, short, color, dashed,
-    pts: rl.filter(r => r[k] != null).map((r, i) => ({ x: r[xKey] ?? i, y: r[k] })),
+    pts: rows.filter(r => r[k] != null && r[k] !== "").map((r, i) => ({ x: r[xKey] ?? i, y: r[k] })),
   });
 
-  drawLineChart("c-rl-ret", [
-    mk("reward", "Mean Reward", "Reward", "#e05a3a"),
-    mk("mean_return", "Mean Return", "Return", "#e05a3a"),
-    mk("win_rate", "Win Rate", "Win%", "#4ea87f", true),
-  ], { xName: xKey, dec: 2 });
+  if (lg.length) {
+    const lx = lg[0].step != null ? "step" : "update";
+    drawLineChart("c-lg-win", [
+      mkFrom(lg, lx, "sp_win_rate", "Self-Play Win%", "Self-Play", "#eae8e3"),
+      mkFrom(lg, lx, "sb_win_rate", "SmashBot Fox Win%", "SmashBot", "#e05a3a"),
+      mkFrom(lg, lx, "cpu_win_rate", "Lv.9 CPU Win%", "Lv.9 CPU", "#4ea87f"),
+      mkFrom(lg, lx, "win_rate", "Overall Win%", "All", "#73716a", true),
+    ], { xName: lx, pct: true, minY: 0, maxY: 1 });
 
-  drawLineChart("c-rl-stocks", [
-    mk("stocks_taken", "Stocks Taken", "Taken", "#4ea87f"),
-    mk("stocks_lost", "Stocks Lost", "Lost", "#73716a"),
-    mk("self_destructs", "Self-Destructs", "SDs", "#e05a3a", true),
-  ], { xName: xKey, minY: 0, maxY: 4.2, dec: 2 });
+    drawLineChart("c-lg-stocks", [
+      mkFrom(lg, lx, "stocks_taken", "Avg Stocks Taken", "Taken", "#4ea87f"),
+      mkFrom(lg, lx, "stocks_lost", "Avg Stocks Lost", "Lost", "#73716a"),
+      mkFrom(lg, lx, "sb_stocks_taken", "vs. SmashBot Stocks", "vs SB", "#d49448"),
+      mkFrom(lg, lx, "self_destructs", "Avg Self-Destructs", "SDs", "#e05a3a", true),
+    ], { xName: lx, minY: 0, maxY: 4.2, dec: 2 });
 
-  drawLineChart("c-rl-dmg", [
-    mk("damage_dealt", "Damage Dealt", "Dealt", "#4ea87f"),
-    mk("damage_taken", "Damage Taken", "Taken", "#73716a", true),
-  ], { xName: xKey, minY: 0, dec: 1 });
+    drawLineChart("c-lg-ret", [
+      mkFrom(lg, lx, "reward", "Mean Reward", "Reward", "#e05a3a"),
+      mkFrom(lg, lx, "recoveries", "Hit Recoveries/Match", "Recov", "#4ea87f", true),
+    ], { xName: lx, dec: 2 });
 
-  drawLineChart("c-rl-ppo", [
-    mk("policy_loss", "Policy Loss", "Policy", "#eae8e3"),
-    mk("value_loss", "Value Loss", "Value", "#73716a"),
-    mk("entropy", "Entropy", "Ent", "#4ea87f", true),
-    mk("kl_div", "KL Div", "KL", "#e05a3a", true),
-  ], { xName: xKey, dec: 3 });
+    drawLineChart("c-lg-ppo", [
+      mkFrom(lg, lx, "bc_kl", "BC KL Anchor", "BC KL", "#e05a3a"),
+      mkFrom(lg, lx, "entropy", "Entropy", "Ent", "#4ea87f", true),
+      mkFrom(lg, lx, "value_loss", "Value Loss", "Value", "#73716a"),
+      mkFrom(lg, lx, "policy_loss", "Policy Loss", "Policy", "#eae8e3", true),
+    ], { xName: lx, dec: 3 });
+  }
+
+  if (rl.length) {
+    const xKey = rl[0].step != null ? "step" : (rl[0].episode != null ? "episode" : "update");
+    const mk = (k, label, short, color, dashed = false) => mkFrom(rl, xKey, k, label, short, color, dashed);
+
+    drawLineChart("c-rl-ret", [
+      mk("reward", "Mean Reward", "Reward", "#e05a3a"),
+      mk("mean_return", "Mean Return", "Return", "#e05a3a"),
+      mk("win_rate", "Win Rate", "Win%", "#4ea87f", true),
+    ], { xName: xKey, dec: 2 });
+
+    drawLineChart("c-rl-stocks", [
+      mk("stocks_taken", "Stocks Taken", "Taken", "#4ea87f"),
+      mk("stocks_lost", "Stocks Lost", "Lost", "#73716a"),
+      mk("self_destructs", "Self-Destructs", "SDs", "#e05a3a", true),
+    ], { xName: xKey, minY: 0, maxY: 4.2, dec: 2 });
+
+    drawLineChart("c-rl-dmg", [
+      mk("damage_dealt", "Damage Dealt", "Dealt", "#4ea87f"),
+      mk("damage_taken", "Damage Taken", "Taken", "#73716a", true),
+    ], { xName: xKey, minY: 0, dec: 1 });
+
+    drawLineChart("c-rl-ppo", [
+      mk("policy_loss", "Policy Loss", "Policy", "#eae8e3"),
+      mk("value_loss", "Value Loss", "Value", "#73716a"),
+      mk("entropy", "Entropy", "Ent", "#4ea87f", true),
+      mk("kl_div", "KL Div", "KL", "#e05a3a", true),
+    ], { xName: xKey, dec: 3 });
+  }
 })();
 </script>
 </body>

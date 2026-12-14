@@ -586,7 +586,7 @@ def _safe_stop_console(console: Any) -> None:
 
 
 def _opp_css_ready(gamestate: Any, opponent_port: int, opp_char: Any, cpu_level: int) -> bool:
-    """Ensure opponent port finishes picking character and CPU level before port 1 presses START."""
+    """Ensure opponent port finishes picking character and CPU/human mode before port 1 presses START."""
     if gamestate.menu_state not in (melee.Menu.CHARACTER_SELECT, melee.Menu.SLIPPI_ONLINE_CSS):
         return True
     opp_state = gamestate.players.get(opponent_port)
@@ -598,6 +598,13 @@ def _opp_css_ready(gamestate: Any, opponent_port: int, opp_char: Any, cpu_level:
         if int(getattr(opp_state, "cpu_level", 0)) != int(cpu_level):
             return False
         if bool(getattr(opp_state, "is_holding_cpu_slider", False)):
+            return False
+    else:
+        char_sel = getattr(opp_state, "character_selected", opp_char)
+        if char_sel != opp_char:
+            return False
+        ctrl_status = getattr(opp_state, "controller_status", melee.ControllerStatus.CONTROLLER_HUMAN)
+        if ctrl_status != melee.ControllerStatus.CONTROLLER_HUMAN:
             return False
     return True
 
