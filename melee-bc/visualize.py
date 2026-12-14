@@ -358,8 +358,8 @@ function drawLineChart(elId, seriesList, opts = {}) {
     return;
   }
 
-  const W = 520, H = 228;
-  const padL = 42, padR = 112, padT = 10, padB = 28;
+  const W = opts.width || 520, H = opts.height || 228;
+  const padL = 42, padR = opts.padR || 112, padT = 10, padB = 28;
   const plotW = W - padL - padR, plotH = H - padT - padB;
 
   const xs = series.flatMap(s => s.pts.map(p => p.x));
@@ -419,6 +419,15 @@ function drawLineChart(elId, seriesList, opts = {}) {
   for (let i = 1; i < labelSlots.length; i++) {
     if (labelSlots[i].y - labelSlots[i - 1].y < 13) {
       labelSlots[i].y = labelSlots[i - 1].y + 13;
+    }
+  }
+  const maxLabelY = H - padB - 2;
+  if (labelSlots.length && labelSlots[labelSlots.length - 1].y > maxLabelY) {
+    labelSlots[labelSlots.length - 1].y = maxLabelY;
+    for (let i = labelSlots.length - 2; i >= 0; i--) {
+      if (labelSlots[i + 1].y - labelSlots[i].y < 13) {
+        labelSlots[i].y = labelSlots[i + 1].y - 13;
+      }
     }
   }
   labelSlots.forEach(item => {
@@ -617,20 +626,55 @@ function drawHorizBars(elId, rows, pairSpecs) {
     return;
   }
 
+  const smoothPts = (pts, win = 10) => {
+    if (!pts.length) return [];
+    const out = [];
+    let acc = 0;
+    for (let i = 0; i < pts.length; i++) {
+      acc += pts[i].y;
+      if (i >= win) acc -= pts[i - win].y;
+      const denom = Math.min(i + 1, win);
+      out.push({ x: pts[i].x, y: acc / denom, note: `raw ${pts[i].y.toFixed(2)}` });
+    }
+    return out;
+  };
+  const recentAvg = (rows, k, win = 10) => {
+    const vals = rows.map(r => r[k]).filter(v => v != null && v !== "");
+    if (!vals.length) return null;
+    const slice = vals.slice(-win);
+    return slice.reduce((a, b) => a + b, 0) / slice.length;
+  };
+
   let html = "";
   if (lg.length) {
+    const fmtWin = k => {
+      const v = recentAvg(lg, k, 10);
+      return v == null ? "—" : (v * 100).toFixed(0) + "%";
+    };
     html += `
     <div style="margin-bottom:28px;">
       <div class="row">
         <div class="figure">
-          <h2>League Win Rate by Opponent</h2>
-          <p class="caption">4-way mixed updates: Self-Play pool, Slippi-AI (ONNX), SmashBot Fox, and rotated Lv.9 CPUs</p>
-          <div class="chart" id="c-lg-win"></div>
+          <h2>Self-Play Pool</h2>
+          <p class="caption">10-update rolling avg (20 matches) · recent win rate ${fmtWin("sp_win_rate")}</p>
+          <div class="chart" id="c-lg-sp"></div>
         </div>
         <div class="figure">
-          <h2>League Stocks &amp; Self-Destructs</h2>
-          <p class="caption">Overall stocks taken/lost, stocks vs. Slippi-AI &amp; SmashBot, and SD rate</p>
-          <div class="chart" id="c-lg-stocks"></div>
+          <h2>Slippi-AI (ONNX)</h2>
+          <p class="caption">10-update rolling avg (Ganon, Fox, Marth, Falco) · recent win rate ${fmtWin("sai_win_rate")}</p>
+          <div class="chart" id="c-lg-sai"></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="figure">
+          <h2>SmashBot Fox (diff 4)</h2>
+          <p class="caption">10-update rolling avg (20 matches) · recent win rate ${fmtWin("sb_win_rate")}</p>
+          <div class="chart" id="c-lg-sb"></div>
+        </div>
+        <div class="figure">
+          <h2>Lv.9 CPUs (rotated)</h2>
+          <p class="caption">10-update rolling avg (Marth, Fox, Falco, Falcon, Peach) · recent win rate ${fmtWin("cpu_win_rate")}</p>
+          <div class="chart" id="c-lg-cpu"></div>
         </div>
       </div>
       <div class="row">
@@ -641,7 +685,7 @@ function drawHorizBars(elId, rows, pairSpecs) {
         </div>
         <div class="figure">
           <h2>League PPO &amp; BC Anchor Stability</h2>
-          <p class="caption">BC KL divergence (anchored at 0.08), entropy, value loss, and policy loss</p>
+          <p class="caption">BC KL divergence, entropy, value loss, and policy loss</p>
           <div class="chart" id="c-lg-ppo"></div>
         </div>
       </div>
@@ -683,24 +727,37 @@ function drawHorizBars(elId, rows, pairSpecs) {
     pts: rows.filter(r => r[k] != null && r[k] !== "").map((r, i) => ({ x: r[xKey] ?? i, y: r[k] })),
   });
 
+  const mkSmooth = (rows, xKey, k, label, short, color, dashed = false, win = 10) => ({
+    label, short, color, dashed,
+    pts: smoothPts(rows.filter(r => r[k] != null && r[k] !== "").map((r, i) => ({ x: r[xKey] ?? i, y: r[k] })), win),
+  });
+
   if (lg.length) {
     const lx = lg[0].step != null ? "step" : "update";
-    drawLineChart("c-lg-win", [
-      mkFrom(lg, lx, "sp_win_rate", "Self-Play Win%", "Self-Play", "#eae8e3"),
-      mkFrom(lg, lx, "sai_win_rate", "Slippi-AI Win%", "Slippi-AI", "#5da5e8"),
-      mkFrom(lg, lx, "sb_win_rate", "SmashBot Fox Win%", "SmashBot", "#e05a3a"),
-      mkFrom(lg, lx, "cpu_win_rate", "Lv.9 CPU Win%", "Lv.9 CPU", "#4ea87f"),
-    ], { xName: lx, pct: true, minY: 0, maxY: 1 });
+    const oppOpts = { xName: lx, minY: 0, maxY: 4.0, dec: 2, height: 185, padR: 92 };
 
-    drawLineChart("c-lg-stocks", [
-      mkFrom(lg, lx, "stocks_taken", "Avg Stocks Taken", "Taken", "#4ea87f"),
-      mkFrom(lg, lx, "sai_stocks_taken", "vs. Slippi-AI Stocks", "vs SAI", "#5da5e8"),
-      mkFrom(lg, lx, "sb_stocks_taken", "vs. SmashBot Stocks", "vs SB", "#d49448"),
-      mkFrom(lg, lx, "self_destructs", "Avg Self-Destructs", "SDs", "#e05a3a", true),
-    ], { xName: lx, minY: 0, maxY: 4.2, dec: 2 });
+    drawLineChart("c-lg-sp", [
+      mkSmooth(lg, lx, "sp_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#eae8e3", false, 10),
+      mkSmooth(lg, lx, "sp_sd", "Self-Destructs (10-upd avg)", "SDs", "#e05a3a", true, 10),
+    ], oppOpts);
+
+    drawLineChart("c-lg-sai", [
+      mkSmooth(lg, lx, "sai_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#5da5e8", false, 10),
+      mkSmooth(lg, lx, "sai_sd", "Self-Destructs (10-upd avg)", "SDs", "#e05a3a", true, 10),
+    ], oppOpts);
+
+    drawLineChart("c-lg-sb", [
+      mkSmooth(lg, lx, "sb_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#d49448", false, 10),
+      mkSmooth(lg, lx, "sb_sd", "Self-Destructs (10-upd avg)", "SDs", "#e05a3a", true, 10),
+    ], oppOpts);
+
+    drawLineChart("c-lg-cpu", [
+      mkSmooth(lg, lx, "cpu_stocks_taken", "Stocks Taken (10-upd avg)", "Taken", "#4ea87f", false, 10),
+      mkSmooth(lg, lx, "cpu_sd", "Self-Destructs (10-upd avg)", "SDs", "#e05a3a", true, 10),
+    ], oppOpts);
 
     drawLineChart("c-lg-ret", [
-      mkFrom(lg, lx, "reward", "Mean Reward", "Reward", "#e05a3a"),
+      mkSmooth(lg, lx, "reward", "Mean Reward (5-upd avg)", "Reward", "#e05a3a", false, 5),
       mkFrom(lg, lx, "air_dodges_per_min", "Total AD/min (w/ wavedash)", "AD/m", "#73716a", true),
       mkFrom(lg, lx, "offstage_ad_per_min", "Offstage Panic AD/min", "Off AD/m", "#d49448", true),
     ], { xName: lx, dec: 2 });
