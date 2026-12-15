@@ -188,15 +188,36 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
     2. **Windows Live Play `Delay: 2f`:** Windows `libmelee` defaults to `online_delay=2`, adding 2 frames of netplay lag vs. our `0f` WSL2 training. Fixed in `2a406bf` (`online_delay=0`).
     3. **Wavedash Erasure & Grounded Spam:** Driving total air-dodges to `0.0/min` also wiped out onstage wavedashing/wavelanding (`EscapeAir`), and a loose KL anchor against CPUs rewarded standing still waiting for grounded swings.
     4. **Missed Low-% SDs:** Dying off the bottom blastzone at `31%` or `60%` after a tiny 4% tap wasn't flagged as an SD by the 180-frame timer alone.
-- **Clean 4-Way League Recipe (Current Run):**
-  - Deleted poisoned league checkpoints/pool and started fresh from **`checkpoints/best_phase_c_ft.pt`** (preserving fluid human BC movement & wavedashing, while seeding Phase 1's `rl_best.pt` into the PFSP self-play pool!).
-  - Added **`vladfi1/slippi-ai` (Phillip II)** via pure **`onnxruntime`** (`src/slippi_ai_adapter.py`, 4 compact ~20 MB official ONNX checkpoints: `ganon_d18_ditto`, `fox_d18_imitation_v3`, `marth_d18_imitation_v3`, `falco_d18_imitation_v3` — `0` errors, `~2.3x` single-threaded CPU speed!).
-  - **Fixed Rewards & Anchor:** `recovery_bonus = 0.0`, tighter BC KL anchor (`kl_coef = 0.08`), **offstage-only** air-dodge penalty (`-0.25` when `is_offstage`, `0.0` for onstage wavedashes!), and low-% (`<65%`) bottom-blastzone SD detection.
-  - **Balanced 8-Match Mix per Update (`--league-mix 2 2 2 2`):** 2 Self-Play + 2 Slippi-AI + 2 SmashBot Fox + 2 rotated Lv.9 CPUs (`Marth, Fox, Falco, Falcon, Peach`).
+- **Attempt 2 & 3 (Abandoned at Update 87):**
+  - Attempt 2 started fresh from `best_phase_c_ft.pt` directly against all 4 tough bosses (`slippi-ai`, diff-4 SmashBot, Lv.9 CPUs, `rl_best.pt`), causing entropy collapse (`0.82 -> 0.27`) and passive timeouts in Self-Play.
+  - Attempt 3 warm-started from `rl_best.pt` with higher entropy (`ent_coef=0.008`), lower KL (`0.03`), and stronger anti-stall (`-0.001/f` after 180f), restoring active play (`50-100%` SP, `50%` SmashBot, `50%` Lv.9 CPU) but plateauing flat for ~50 updates (`rew ~ -5`, `sd ~ 1.8-2.5`, `0%` vs. `slippi-ai`). This motivated the **v3** feature, capacity, and staged-curriculum upgrade.
 
 ---
 
-## Progression Summary (Lv.3 Marth Benchmarks)
+### 12. v3 Architecture, `action_frame` Parity Fix, Re-Ingest & Staged League RL
+*Commits: `ec37765`+*
+
+- **Observation & Capacity Upgrade (`CONT_DIM`: `28 → 38`, `proj_dim = 10`, `hidden_dim`: `256 → 384`, `1.66M` params):**
+  - Added 10 zero-NaN features present on 100% of `.slp` v2.0.1/v3.x replays: `self_ledge_dx/dy`, `opp_ledge_dx/dy`, `self_bottom_bz_margin`, `dist_to_opp`, masked `self_hitstun` / `opp_hitstun` (`misc_as` on states `75..91` & `181`), and `self_on_plat` / `opp_on_plat` (`on_ground & y > 3.0`).
+  - Added a **zero-initialized residual projectile encoder** (`proj_net: Linear(10, 32) -> LayerNorm -> GELU -> Linear(32, D)`) consuming the 2 nearest active non-self projectiles live in Dolphin (`encode_libmelee_projectiles`), giving exact `0.0` initial KL shift at BC→RL handoff while letting PPO learn laser/projectile responses online.
+- **Exact `action_frame` Parity Fix (`src/encoding.py`):**
+  - Live-vs-ingest parity testing against a real 8,108-frame Falco match caught that `libmelee`'s `__fixframeindexing()` only adds `+1` to actions listed in `melee/actiondata.csv` (`zeroindex == True`), not all actions. Inverting `zero_indices` per `(character, action)` and applying `floor(state_age)` dropped overall max error across **all 38 features** to **`0.000974`** (pure `float16` rounding) with **`0/8,108`** categorical mismatches.
+- **Single Clean v3 Re-Ingest & BC Training (`5.58 GB` total shards):**
+  - Re-ingested `20.06M` Ganondorf train + `2.28M` locked val frames + `35.17M` multi-char pretrain frames (150/char across 25 folders).
+  - **v3 Pretrain (`checkpoints/v3_pretrain_best.pt`, 2 epochs):** `val_loss=0.9440`, `main_acc_all=87.00%`, `main_acc_nn=81.67%`, `btn_f1=86.47%`.
+  - **v3 Ganondorf FT (`checkpoints/v3_bc_best.pt`, 4 epochs):** **`val_loss=0.8619`** (beating Phase C's `0.8823` by `-0.0204`), `main_acc_all=87.23%`, `main_acc_nn=81.94%`, **`btn_f1=86.82%`** (`+0.94%` over Phase C).
+  - **Pure-BC 5-Match Benchmarks (`state/v3_bc_benchmark.json`, zero RL yet):**
+    - **vs. Lv.3 Marth:** `20%` win (incl. `4–2`, `557` dmg, `0` SDs on FD), `2.20–3.60` stocks, **`325.1 / 100.4` dmg (`3.24x` ratio)**, `2.20` SDs.
+    - **vs. Lv.7 Marth:** **`1.20–4.00` stocks** (up from Phase C's `0.60`, peak `3` stocks on FD), **`172.7 / 304.8` dmg** (up from `119.4`), **`1.60` SDs** (slashed from `2.60` before RL!).
+- **Staged League RL Curriculum (`src/rl_train.py --staged-league`):**
+  - Starts from `checkpoints/v3_bc_best.pt` (seeding PFSP with both `v3_bc_best.pt` and Phase 1 `rl_best.pt`), ramping across 3 stages:
+    1. **Stage 1 (Stabilize):** `4 SP + 2 SmashBot (diff 2) + 2 CPU (Lv.7)` → advances at rolling 16-match `win >= 60%` & `sd <= 1.2`.
+    2. **Stage 2 (Imitation):** `2 SP + 2 Slippi-AI (Marth/Falco/Fox) + 2 SmashBot (diff 3) + 2 CPU (Lv.9)` → advances at `win >= 50%` & `sd <= 1.2`.
+    3. **Stage 3 (Full Boss):** `2 SP + 2 Slippi-AI (Ganon/Fox/Marth/Falco) + 2 SmashBot (diff 4) + 2 CPU (Lv.9)`.
+
+---
+
+## Progression Summary (Lv.3 & Lv.7/9 Marth Benchmarks)
 
 | Stage | Key Change | Win Rate | Avg Stocks | Avg Dmg (Dealt / Taken) | Ratio | Avg SDs | AD/min |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -204,7 +225,9 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
 | **Phase B** | v2 Stateful + stochastic sampling | `0%` | `0.00–4.00` | `42.4 / 60.0` | `0.71x` | `2.60` | `1.46` |
 | **Phase B (Parity Fix)** | Fixed double-flush lag + `action_frame` | `0%` | `0.00–4.00` | `51.4 / 36.3` | `1.42x` | `2.60` | `0.71` |
 | **Phase C Fine-Tune** | Multi-char pretrain + 11-combo buttons + offstage weights + noise + SD mask | `40%` | `2.80–3.00` | `373.5 / 144.1` | `2.59x` | `2.20` | `8.71` |
-| **RL (`rl_best.pt`, Lv.3)** | Recurrent PPO (100 updates, 10.09M frames) | **`100%`** | **`4.00–0.80`** | **`545.9 / 89.3`** | **`6.11x`** | **`0.40`** | **`0.00`** |
+| **v3 BC (`v3_bc_best.pt`, Lv.3)** | 38 cont + 384 GRU + exact `action_frame` parity (pure BC) | `20%` | `2.20–3.60` | `325.1 / 100.4` | **`3.24x`** | `2.20` | `8.79` |
+| **v3 BC (`v3_bc_best.pt`, Lv.7)** | Same pure-BC checkpoint vs. Lv.7 Marth (vs. Phase C `0.60` st / `2.60` SDs) | `0%` | `1.20–4.00` | `172.7 / 304.8` | `0.57x` | **`1.60`** | `5.76` |
+| **RL (`rl_best.pt`, Lv.3)** | v2 Recurrent PPO (100 updates, 10.09M frames) | **`100%`** | **`4.00–0.80`** | **`545.9 / 89.3`** | **`6.11x`** | **`0.40`** | **`0.00`** |
 | **RL (`rl_best.pt`, Lv.7)** | Same checkpoint vs. Lv.7 Marth | **`80%`** | **`3.80–3.00`** | **`552.2 / 378.3`** | **`1.46x`** | `1.80` | **`0.00`** |
 | **RL (`rl_best.pt`, Lv.9)** | Same checkpoint vs. Lv.9 Marth | **`100%`** | **`4.00–2.80`** | **`595.2 / 437.5`** | **`1.36x`** | `1.20` | **`0.00`** |
 
@@ -252,9 +275,11 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
 Run all commands from inside `melee-bc/` (`cd C:\Users\aiden\Documents\melee\melee-bc`).
 
 Swap `--checkpoint` to whichever model you want to watch:
-- `checkpoints/rl_league_best.pt` (latest Phase 2 League model — trained vs. Self-Play, SmashBot Fox & Lv.9 CPUs)
-- `checkpoints/rl_best.pt` (Phase 1 Curriculum model — 5–0 vs. Lv.9 Marth)
-- `checkpoints/best_phase_c_ft.pt` (pure Behavioral Cloning baseline before RL)
+- `checkpoints/rl_league_best.pt` (latest v3 Staged League RL model)
+- `checkpoints/rl_league_latest.pt` (most recent RL update checkpoint)
+- `checkpoints/v3_bc_best.pt` (pure v3 Behavioral Cloning baseline before RL)
+- `checkpoints/rl_best.pt` (v2 Phase 1 Curriculum model — 5–0 vs. Lv.9 Marth)
+- `checkpoints/best_phase_c_ft.pt` (v2 Phase C pure BC baseline)
 
 ### 1. Watch Ganondorf vs. Any CPU Character & Level
 Change `--opponent-char` (`MARTH`, `FOX`, `FALCO`, `CPTFALCON`, `PEACH`, `JIGGLYPUFF`, `GANONDORF`, `LUIGI`, `SAMUS`, `DR_MARIO`, `LINK`, `PIKACHU`, etc. — note `SHEIK` cannot be picked by a CPU), `--cpu-level` (`1`–`9`), and `--stage` (`BATTLEFIELD`, `FINAL_DESTINATION`, `YOSHIS_STORY`, `DREAM_LAND_64`, `POKEMON_STADIUM`):

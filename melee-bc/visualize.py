@@ -83,6 +83,8 @@ def collect_data(state_dir: Path) -> Dict[str, Any]:
         ("Phase B · v2 Stateful", "#e8e6e1", False, state_dir / "full_train_v2_metrics.csv"),
         ("Phase C · Pretrain", "#d49448", True, state_dir / "pretrain_metrics.csv"),
         ("Phase C · Ganon FT", "#e05a3a", False, state_dir / "finetune_metrics.csv"),
+        ("v3 · Pretrain (384)", "#5da5e8", True, state_dir / "v3_pretrain_metrics.csv"),
+        ("v3 · Ganon FT (384)", "#4ea87f", False, state_dir / "v3_finetune_metrics.csv"),
     ]
     full_runs = []
     for label, color, dashed, path in bc_runs:
@@ -516,14 +518,15 @@ function drawHorizBars(elId, rows, pairSpecs) {
     { lbl: "Curriculum RL (Phase 1)", val: rlLast ? `Upd ${rlLast.update ?? DATA.rl.length}` : "Not started", ctx: rlLast ? `${((rlLast.step || 0)/1e6).toFixed(2)}M frames · Lv.${rlLast.cpu_level ?? "?"} win ${((rlLast.win_rate || 0)*100).toFixed(0)}%` : "awaiting state/rl_metrics.csv" },
   ];
   if (lgLast) {
+    const stTag = lgLast.league_stage ? `S${lgLast.league_stage} · ` : "";
     const spW = lgLast.sp_win_rate != null ? `SP ${(lgLast.sp_win_rate*100).toFixed(0)}%` : "";
     const saiW = lgLast.sai_win_rate != null ? `SAI ${(lgLast.sai_win_rate*100).toFixed(0)}%` : "";
     const sbW = lgLast.sb_win_rate != null ? `SB ${(lgLast.sb_win_rate*100).toFixed(0)}%` : "";
     const cpuW = lgLast.cpu_win_rate != null ? `CPU ${(lgLast.cpu_win_rate*100).toFixed(0)}%` : "";
     items.push({
-      lbl: "League RL (Phase 2)",
+      lbl: "League RL (v3 Staged)",
       val: `Upd ${lgLast.update ?? DATA.rl_league.length}`,
-      ctx: `${((lgLast.step || 0)/1e6).toFixed(2)}M frames · ${[spW, saiW, sbW, cpuW].filter(Boolean).join(" · ")}`,
+      ctx: `${stTag}${((lgLast.step || 0)/1e6).toFixed(2)}M frames · ${[spW, saiW, sbW, cpuW].filter(Boolean).join(" · ")}`,
     });
   }
   document.getElementById("summary-list").innerHTML = items.map(it =>
@@ -667,13 +670,13 @@ function drawHorizBars(elId, rows, pairSpecs) {
       </div>
       <div class="row">
         <div class="figure">
-          <h2>SmashBot Fox (diff 4)</h2>
-          <p class="caption">10-update rolling avg (20 matches) · recent win rate ${fmtWin("sb_win_rate")}</p>
+          <h2>SmashBot Fox</h2>
+          <p class="caption">10-update rolling avg (staged diff 2→3→4) · recent win rate ${fmtWin("sb_win_rate")}</p>
           <div class="chart" id="c-lg-sb"></div>
         </div>
         <div class="figure">
-          <h2>Lv.9 CPUs (rotated)</h2>
-          <p class="caption">10-update rolling avg (Marth, Fox, Falco, Falcon, Peach) · recent win rate ${fmtWin("cpu_win_rate")}</p>
+          <h2>Rotated CPUs</h2>
+          <p class="caption">10-update rolling avg (Lv.7→9 Marth, Fox, Falco, Falcon, Peach) · recent win rate ${fmtWin("cpu_win_rate")}</p>
           <div class="chart" id="c-lg-cpu"></div>
         </div>
       </div>
