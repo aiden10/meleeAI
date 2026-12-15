@@ -70,12 +70,50 @@ RL_LEAGUE_METRICS_HEADER = RL_METRICS_HEADER + [
     "pool_size",
     "sb_errors",
     "sai_errors",
+    "league_stage",
 ]
 
 CURRICULUM_LEVELS = (3, 5, 7, 9)
 DEFAULT_STAGES = ("BATTLEFIELD", "FINAL_DESTINATION", "YOSHIS_STORY", "DREAM_LAND_64", "POKEMON_STADIUM")
 DEFAULT_OPPONENTS = ("MARTH", "FOX", "FALCO", "CPTFALCON", "PEACH")
 DEFAULT_SLIPPI_AI_CHARS = ("GANONDORF", "FOX", "MARTH", "FALCO")
+
+# Staged League RL curriculum: prevents fresh BC collapse by ramping difficulty cleanly across 3 stages.
+LEAGUE_STAGES: Tuple[Dict[str, Any], ...] = (
+    {
+        "stage_num": 1,
+        "name": "Stabilize",
+        "mix": (4, 0, 2, 2),
+        "cpu_level": 7,
+        "smashbot_difficulty": 2,
+        "sai_chars": (),
+        "min_win": 0.60,
+        "max_sd": 1.20,
+        "max_updates": 40,
+    },
+    {
+        "stage_num": 2,
+        "name": "Imitation",
+        "mix": (2, 2, 2, 2),
+        "cpu_level": 9,
+        "smashbot_difficulty": 3,
+        "sai_chars": ("MARTH", "FALCO", "FOX"),
+        "min_win": 0.50,
+        "max_sd": 1.20,
+        "max_updates": 50,
+    },
+    {
+        "stage_num": 3,
+        "name": "Boss",
+        "mix": (2, 2, 2, 2),
+        "cpu_level": 9,
+        "smashbot_difficulty": 4,
+        "sai_chars": ("GANONDORF", "FOX", "MARTH", "FALCO"),
+        "min_win": 1.01,
+        "max_sd": 0.0,
+        "max_updates": 9999,
+    },
+)
 
 
 class SelfPlayPool:
@@ -210,6 +248,8 @@ def _collate_chunks(chunks: List[Dict[str, np.ndarray]], indices: List[int], dev
         "prev_cstick": torch.from_numpy(np.stack([c["prev_cstick"] for c in sel], axis=0)).to(device=device, dtype=torch.long),
         "prev_buttons": torch.from_numpy(np.stack([c["prev_buttons"] for c in sel], axis=0)).to(device=device, dtype=torch.float32),
     }
+    if "proj" in sel[0]:
+        obs["proj"] = torch.from_numpy(np.stack([c["proj"] for c in sel], axis=0)).to(device=device, dtype=torch.float32)
     actions = {
         "btn_combo": torch.from_numpy(np.stack([c["act_btn_combo"] for c in sel], axis=0)).to(device=device, dtype=torch.long),
         "btn_vec": torch.from_numpy(np.stack([c["act_btn_vec"] for c in sel], axis=0)).to(device=device, dtype=torch.float32),
@@ -402,6 +442,9 @@ def run_rl_training(args: argparse.Namespace) -> None:
     curriculum_idx = 0
     if args.start_cpu_level in CURRICULUM_LEVELS:
         curriculum_idx = CURRICULUM_LEVELS.index(args.start_cpu_level)
+    staged_league = bool(is_league and args.staged_league)
+    league_stage_idx = max(0, min(len(LEAGUE_STAGES) - 1, int(args.start_league_stage) - 1))
+    stage_updates = 0
     best_score = -1e9
 
     if is_league:
@@ -434,10 +477,13 @@ def run_rl_training(args: argparse.Namespace) -> None:
             total_frames = int(r_ckpt.get("total_frames", 0))
             total_episodes = int(r_ckpt.get("total_episodes", 0))
             curriculum_idx = int(r_ckpt.get("curriculum_idx", curriculum_idx))
+            league_stage_idx = int(r_ckpt.get("league_stage_idx", league_stage_idx))
+            stage_updates = int(r_ckpt.get("stage_updates", stage_updates))
             best_score = float(r_ckpt.get("best_score", best_score))
             print(
                 f"Resumed RL ({args.mode}) from {res_p.name}: update={start_update}, frames={total_frames:,}, "
-                f"episodes={total_episodes}, cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, best_score={best_score:.3f}"
+                f"episodes={total_episodes}, cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, "
+                f"league_stage={league_stage_idx + 1 if staged_league else 0}, best_score={best_score:.3f}"
             )
 
     sp_pool: Optional[SelfPlayPool] = None
@@ -452,21 +498,31 @@ def run_rl_training(args: argparse.Namespace) -> None:
 
     league_schedule: List[str] = []
     if is_league:
-        if len(args.league_mix) == 3:
-            n_sp, n_sb, n_cpu = [int(x) for x in args.league_mix]
-            n_sai = 0
-        elif len(args.league_mix) == 4:
-            n_sp, n_sai, n_sb, n_cpu = [int(x) for x in args.league_mix]
-        else:
-            raise ValueError("--league-mix expects 4 ints: SP SAI SB CPU (or legacy 3 ints: SP SB CPU)")
-        league_schedule = _interleave_league_types(n_sp, n_sai, n_sb, n_cpu)
-        if not league_schedule:
-            raise ValueError("--league-mix must sum to >= 1")
-        if n_sb > 0 and not (smashbot_dir / "esagent.py").is_file():
-            raise FileNotFoundError(f"SmashBot not found at {smashbot_dir}")
-        if n_sai > 0:
-            for ch in slippi_ai_chars:
+        if staged_league:
+            # Verify all Stage 1-3 assets up front so stage advancement never fails mid-run
+            if not (smashbot_dir / "esagent.py").is_file():
+                raise FileNotFoundError(f"SmashBot not found at {smashbot_dir}")
+            for ch in DEFAULT_SLIPPI_AI_CHARS:
                 resolve_slippi_ai_model(slippi_ai_models_dir, ch)
+            st_cfg = LEAGUE_STAGES[league_stage_idx]
+            n_sp, n_sai, n_sb, n_cpu = st_cfg["mix"]
+            league_schedule = _interleave_league_types(n_sp, n_sai, n_sb, n_cpu)
+        else:
+            if len(args.league_mix) == 3:
+                n_sp, n_sb, n_cpu = [int(x) for x in args.league_mix]
+                n_sai = 0
+            elif len(args.league_mix) == 4:
+                n_sp, n_sai, n_sb, n_cpu = [int(x) for x in args.league_mix]
+            else:
+                raise ValueError("--league-mix expects 4 ints: SP SAI SB CPU (or legacy 3 ints: SP SB CPU)")
+            league_schedule = _interleave_league_types(n_sp, n_sai, n_sb, n_cpu)
+            if not league_schedule:
+                raise ValueError("--league-mix must sum to >= 1")
+            if n_sb > 0 and not (smashbot_dir / "esagent.py").is_file():
+                raise FileNotFoundError(f"SmashBot not found at {smashbot_dir}")
+            if n_sai > 0:
+                for ch in slippi_ai_chars:
+                    resolve_slippi_ai_model(slippi_ai_models_dir, ch)
         sp_pool = SelfPlayPool(
             pool_dir=ckpt_dir / "rl_pool",
             state_path=state_dir / "rl_pool.json",
@@ -491,12 +547,19 @@ def run_rl_training(args: argparse.Namespace) -> None:
     eps_per_update = len(league_schedule) if is_league else int(args.episodes_per_update)
 
     if is_league:
+        stage_desc = (
+            f"STAGED(S{league_stage_idx + 1}:{LEAGUE_STAGES[league_stage_idx]['name']})"
+            if staged_league
+            else "FIXED"
+        )
         print(
-            f"RL 4-WAY LEAGUE PPO starting: updates={start_update}..{start_update + args.num_updates - 1}, "
+            f"RL 4-WAY LEAGUE PPO [{stage_desc}] starting: updates={start_update}..{start_update + args.num_updates - 1}, "
             f"workers={args.num_workers}, mix(SP/SAI/SB/CPU)=({n_sp},{n_sai},{n_sb},{n_cpu}), "
-            f"cpu_level={CURRICULUM_LEVELS[curriculum_idx]}, sb_diff={args.smashbot_difficulty}, "
-            f"sai_chars={slippi_ai_chars}, kl_coef={args.kl_coef}, offstage_ad_pen={args.offstage_ad_penalty}, "
-            f"rec_bonus={args.recovery_bonus}, actor_lr={args.actor_lr:.1e}, critic_lr={args.critic_lr:.1e}, "
+            f"cpu_level={LEAGUE_STAGES[league_stage_idx]['cpu_level'] if staged_league else CURRICULUM_LEVELS[curriculum_idx]}, "
+            f"sb_diff={LEAGUE_STAGES[league_stage_idx]['smashbot_difficulty'] if staged_league else args.smashbot_difficulty}, "
+            f"kl_coef={args.kl_coef}, ent_coef={args.ent_coef}, offstage_ad_pen={args.offstage_ad_penalty}, "
+            f"stall={args.stall_penalty}@{args.stall_grace_frames}f, rec_bonus={args.recovery_bonus}, "
+            f"actor_lr={args.actor_lr:.1e}, critic_lr={args.critic_lr:.1e}, "
             f"value_warmup={args.value_warmup_updates}, pool_size={len(sp_pool.entries) if sp_pool else 0}"
         )
     else:
@@ -511,16 +574,28 @@ def run_rl_training(args: argparse.Namespace) -> None:
     sai_counter = total_episodes
     for update in range(start_update, start_update + int(args.num_updates)):
         up_t0 = time.monotonic()
-        cpu_level = CURRICULUM_LEVELS[curriculum_idx]
+        if staged_league:
+            st_cfg = LEAGUE_STAGES[league_stage_idx]
+            cur_schedule = _interleave_league_types(*st_cfg["mix"])
+            cpu_level = int(st_cfg["cpu_level"])
+            cur_sb_diff = int(st_cfg["smashbot_difficulty"])
+            cur_sai_chars = list(st_cfg["sai_chars"])
+            cur_eps = len(cur_schedule)
+        else:
+            cur_schedule = league_schedule
+            cpu_level = CURRICULUM_LEVELS[curriculum_idx]
+            cur_sb_diff = int(args.smashbot_difficulty)
+            cur_sai_chars = slippi_ai_chars
+            cur_eps = eps_per_update
         value_only = update <= int(args.value_warmup_updates)
 
         save_rl_checkpoint(rollout_weights, ac, optimizer=None, config=config)
 
         tasks: List[Dict[str, Any]] = []
-        for ep_i in range(eps_per_update):
+        for ep_i in range(cur_eps):
             g_ep = total_episodes + ep_i
             stage_name = stages[g_ep % len(stages)]
-            opp_type = league_schedule[ep_i] if is_league else "cpu"
+            opp_type = cur_schedule[ep_i] if is_league else "cpu"
 
             task: Dict[str, Any] = {
                 "weights_path": str(rollout_weights),
@@ -539,6 +614,8 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 "gae_lambda": float(args.gae_lambda),
                 "recovery_bonus": float(args.recovery_bonus),
                 "offstage_ad_penalty": float(args.offstage_ad_penalty),
+                "stall_grace_frames": int(args.stall_grace_frames),
+                "stall_penalty": float(args.stall_penalty),
                 "max_match_frames": int(args.max_match_frames),
             }
             if opp_type == "selfplay" and sp_pool is not None:
@@ -547,7 +624,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 task["opponent_checkpoint"] = str(opp_ckpt)
                 task["opponent_pool_id"] = pool_id
             elif opp_type == "slippi_ai":
-                sai_char = slippi_ai_chars[sai_counter % len(slippi_ai_chars)]
+                sai_char = cur_sai_chars[sai_counter % len(cur_sai_chars)]
                 sai_counter += 1
                 task["opponent_char"] = sai_char
                 task["slippi_ai_model"] = str(resolve_slippi_ai_model(slippi_ai_models_dir, sai_char))
@@ -555,7 +632,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
             elif opp_type == "smashbot":
                 task["opponent_char"] = "FOX"
                 task["smashbot_dir"] = str(smashbot_dir)
-                task["smashbot_difficulty"] = int(args.smashbot_difficulty)
+                task["smashbot_difficulty"] = cur_sb_diff
             tasks.append(task)
 
         all_chunks: List[Dict[str, np.ndarray]] = []
@@ -642,7 +719,8 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 ep_score += 1.0 * float(s["win"]) + 0.25 * float(s["stocks_taken"])
             rolling_scores.append(ep_score)
 
-        cur_score = (sum(rolling_scores) / len(rolling_scores)) + (0.0 if is_league else curriculum_idx * 4.0)
+        stage_bonus = (league_stage_idx * 4.0) if staged_league else (0.0 if is_league else curriculum_idx * 4.0)
+        cur_score = (sum(rolling_scores) / len(rolling_scores)) + stage_bonus
         improved = (not value_only) and (cur_score > best_score)
         if improved:
             best_score = cur_score
@@ -656,6 +734,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
                     "total_frames": total_frames,
                     "total_episodes": total_episodes,
                     "cpu_level": cpu_level,
+                    "league_stage_idx": league_stage_idx,
                     "mode": args.mode,
                     "best_score": best_score,
                 },
@@ -670,6 +749,28 @@ def run_rl_training(args: argparse.Namespace) -> None:
             and (update % int(args.pool_add_every) == 0)
         ):
             added_pool_id = sp_pool.add_snapshot(update, ac, config)
+
+        cur_stage_num = (league_stage_idx + 1) if staged_league else 0
+        if staged_league and not value_only:
+            stage_updates += 1
+            st_cfg = LEAGUE_STAGES[league_stage_idx]
+            if league_stage_idx < len(LEAGUE_STAGES) - 1:
+                win_ok = len(rolling_wins) >= 16 and (sum(rolling_wins) / len(rolling_wins)) >= float(st_cfg["min_win"])
+                sd_ok = len(rolling_sds) >= 16 and (sum(rolling_sds) / len(rolling_sds)) <= float(st_cfg["max_sd"])
+                cap_hit = stage_updates >= int(st_cfg["max_updates"])
+                if (win_ok and sd_ok) or cap_hit:
+                    reason = "criteria met" if (win_ok and sd_ok) else f"max_updates={st_cfg['max_updates']}"
+                    league_stage_idx += 1
+                    stage_updates = 0
+                    rolling_wins.clear()
+                    rolling_sds.clear()
+                    rolling_scores.clear()
+                    nxt = LEAGUE_STAGES[league_stage_idx]
+                    print(
+                        f"  >>> LEAGUE STAGE ADVANCED ({reason}) -> Stage {nxt['stage_num']} ({nxt['name']}): "
+                        f"mix={nxt['mix']}, SB diff={nxt['smashbot_difficulty']}, CPU Lv.{nxt['cpu_level']}, "
+                        f"SAI={nxt['sai_chars']} <<<"
+                    )
 
         if (
             not is_league
@@ -695,6 +796,8 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 "total_frames": total_frames,
                 "total_episodes": total_episodes,
                 "curriculum_idx": curriculum_idx,
+                "league_stage_idx": league_stage_idx,
+                "stage_updates": stage_updates,
                 "mode": args.mode,
                 "best_score": best_score,
             },
@@ -754,6 +857,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
                     "pool_size": len(sp_pool.entries) if sp_pool is not None else 0,
                     "sb_errors": sb_errs,
                     "sai_errors": sai_errs,
+                    "league_stage": cur_stage_num,
                 }
             )
 
@@ -774,8 +878,9 @@ def run_rl_training(args: argparse.Namespace) -> None:
             sai_s = f"{sai_w*100:3.0f}%({sai_st:.1f}st)" if (sai_w is not None and sai_st is not None) else "--"
             sb_s = f"{sb_w*100:3.0f}%({sb_st:.1f}st)" if (sb_w is not None and sb_st is not None) else "--"
             cpu_s = f"{cpu_w*100:3.0f}%" if cpu_w is not None else "--"
+            st_lbl = f" S{cur_stage_num}" if staged_league else ""
             print(
-                f"[LG Upd {update:3d} | {total_frames:9,d}f | {total_episodes:4d}ep] "
+                f"[LG{st_lbl} Upd {update:3d} | {total_frames:9,d}f | {total_episodes:4d}ep] "
                 f"rew={avg_rew:+.3f} | win={avg_win*100:4.1f}% (SP:{sp_s} SAI:{sai_s} SB:{sb_s} CPU:{cpu_s}) | "
                 f"st={avg_st:.2f}-{avg_sl:.2f} | dmg={avg_dd:5.1f}/{avg_dt:5.1f} | "
                 f"sd={avg_sd:.2f} ad={avg_ad:.1f}(off:{avg_oad:.1f}) | kl={ppo_stats['bc_kl']:.3f} | "
@@ -805,6 +910,8 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--episodes-per-update", type=int, default=8)
     parser.add_argument("--league-mix", type=int, nargs="+", default=[2, 2, 2, 2])
+    parser.add_argument("--staged-league", action="store_true", help="Enable 3-stage League difficulty curriculum.")
+    parser.add_argument("--start-league-stage", type=int, default=1, choices=[1, 2, 3])
     parser.add_argument("--smashbot-dir", type=Path, default=Path("external/SmashBot"))
     parser.add_argument("--smashbot-difficulty", type=int, default=4)
     parser.add_argument("--slippi-ai-repo", type=Path, default=Path("external/slippi-ai"))
@@ -814,6 +921,8 @@ def main() -> None:
     parser.add_argument("--pool-max-size", type=int, default=12)
     parser.add_argument("--recovery-bonus", type=float, default=0.0)
     parser.add_argument("--offstage-ad-penalty", type=float, default=0.25)
+    parser.add_argument("--stall-grace-frames", type=int, default=180)
+    parser.add_argument("--stall-penalty", type=float, default=0.0008)
     parser.add_argument("--start-cpu-level", type=int, default=3)
     parser.add_argument("--stages", nargs="+", default=None)
     parser.add_argument("--opponents", nargs="+", default=None)

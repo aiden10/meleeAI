@@ -19,9 +19,16 @@ from src.constants import (
     CSTICK_CENTROIDS,
     MAIN_STICK_CENTROIDS_V1,
     OPP_CHAR_UNKNOWN,
+    PROJ_FEAT_PER_ITEM,
     build_stage_maps,
 )
-from src.encoding import decode_controller, encode_libmelee_frame, get_player_char_id, get_player_xy
+from src.encoding import (
+    decode_controller,
+    encode_libmelee_frame,
+    encode_libmelee_projectiles,
+    get_player_char_id,
+    get_player_xy,
+)
 from src.eval_live import (
     AIRDODGE_ACTION_ID,
     SD_DAMAGE_WINDOW_FRAMES,
@@ -110,6 +117,8 @@ def compute_gae_and_chunk(
             "hx_init": hx_all[s],
             "ref_hx_init": episode["ref_hx_starts"][s],
         }
+        if "proj" in episode:
+            chunk["proj"] = _pad(episode["proj"]).astype(np.float16)
         chunks.append(chunk)
     return chunks
 
@@ -164,6 +173,9 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     max_jumps = int(char_info["max_jumps"])  # type: ignore[arg-type]
     stage_maps = build_stage_maps(config["stages"])
     cont_dim = int(mcfg.get("cont_dim", CONT_DIM_V1))
+    proj_dim = int(mcfg.get("proj_dim", 0))
+    max_projs = max(0, proj_dim // PROJ_FEAT_PER_ITEM)
+    ref_proj_dim = int(ref_ckpt["config"]["model"].get("proj_dim", 0))
     use_opp_char = int(mcfg.get("opp_char_vocab", 0)) > 0
     use_self_char = int(mcfg.get("self_char_vocab", 0)) > 0
     use_prev_action = bool(mcfg.get("use_prev_action", False))
@@ -258,6 +270,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
 
     # Trajectory buffers
     buf_cont: List[np.ndarray] = []
+    buf_proj: List[np.ndarray] = []
     buf_sa: List[int] = []
     buf_oa: List[int] = []
     buf_st: List[int] = []
@@ -500,6 +513,12 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                 pm_t = torch.tensor([[prev_main]], dtype=torch.long) if use_prev_action else None
                 pc_t = torch.tensor([[prev_cstick]], dtype=torch.long) if use_prev_action else None
                 pb_t = torch.from_numpy(prev_buttons).view(1, 1, -1) if use_prev_action else None
+                proj_f = (
+                    encode_libmelee_projectiles(gamestate, self_port=1, max_projectiles=max_projs)
+                    if proj_dim > 0
+                    else None
+                )
+                proj_t = torch.from_numpy(proj_f).view(1, 1, -1) if proj_f is not None else None
 
                 btn_idx, btn_cond_t, main_cls, cstick_cls, logp, val, hidden = ac.act_step(
                     cont_t,
@@ -511,6 +530,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                     prev_main=pm_t,
                     prev_cstick=pc_t,
                     prev_buttons=pb_t,
+                    proj=proj_t,
                     hx=hidden,
                     temperature=temperature,
                 )
@@ -525,6 +545,7 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                         prev_main=pm_t,
                         prev_cstick=pc_t,
                         prev_buttons=pb_t,
+                        proj=(proj_t if ref_proj_dim > 0 else None),
                         hx=ref_hidden,
                         return_hidden=True,
                         return_seq=False,
@@ -532,6 +553,8 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
 
                 btn_vec_np = btn_cond_t.numpy().astype(np.float32)
                 buf_cont.append(cont_f)
+                if proj_f is not None:
+                    buf_proj.append(proj_f)
                 buf_sa.append(int(sa_f))
                 buf_oa.append(int(oa_f))
                 buf_st.append(int(st_f))
@@ -599,6 +622,8 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
         "hx_starts": hx_starts,
         "ref_hx_starts": ref_hx_starts,
     }
+    if proj_dim > 0:
+        episode["proj"] = np.stack(buf_proj, axis=0).astype(np.float32)
     chunks = compute_gae_and_chunk(episode, chunk_len=chunk_len, gamma=gamma, gae_lambda=gae_lambda)
     mins = max(n_frames / 3600.0, 1e-6)
     won_ko = last_opp_stocks <= 0 and last_self_stocks > 0

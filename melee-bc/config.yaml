@@ -19,10 +19,11 @@ ingest:
 
 model:
   trunk: gru
-  cont_dim: 28
+  cont_dim: 38
+  proj_dim: 10
   context_frames: 8
   seq_len: 128
-  hidden_dim: 256
+  hidden_dim: 384
   gru_layers: 2
   dropout: 0.1
   num_main_classes: 37
@@ -41,15 +42,16 @@ model:
   prev_action_span_min: 4
   prev_action_span_max: 16
   autoregressive_head: true
+  categorical_buttons: true
   stateful_bptt: true
 
 pretrain:
-  per_char_cap: 200
+  per_char_cap: 150
   chunk_size: 50
-  epochs: 3
+  epochs: 2
   lr: 3.0e-4
   min_lr: 3.0e-5
-  finetune_epochs: 4
+  finetune_epochs: 5
   finetune_lr: 1.0e-4
   finetune_min_lr: 1.0e-5
 
@@ -60,6 +62,10 @@ train:
   full_train_epochs: 6
   burn_in_frames: 16
   mirror_prob: 0.5
+  offstage_loss_weight: 4.0
+  button_onset_weight: 2.0
+  input_noise_std: 0.015
+  mask_sd_frames: 180
   epochs_per_batch: 2
   max_steps_per_batch: 300
   lr: 3.0e-4

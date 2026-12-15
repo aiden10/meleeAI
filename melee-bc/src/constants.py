@@ -75,14 +75,14 @@ HF_MULTICHAR_DIRS: Dict[str, Dict[str, object]] = {
 }
 
 # Stage mapping:
-# canonical_name -> (slp_external_id, libmelee_internal_id, edge_x, libmelee_name, filename_tags)
-STAGE_INFO: Dict[str, Tuple[int, int, float, str, Tuple[str, ...]]] = {
-    "BATTLEFIELD": (31, 24, 68.4, "BATTLEFIELD", ("(BF)",)),
-    "FINAL_DESTINATION": (32, 25, 85.5657, "FINAL_DESTINATION", ("(FD)",)),
-    "YOSHIS_STORY": (8, 6, 56.0, "YOSHIS_STORY", ("(YS)",)),
-    "DREAM_LAND_64": (28, 26, 77.2713, "DREAMLAND", ("(DL)",)),
-    "POKEMON_STADIUM": (3, 18, 87.75, "POKEMON_STADIUM", ("(PS)",)),
-    "FOUNTAIN_OF_DREAMS": (2, 8, 63.3475, "FOUNTAIN_OF_DREAMS", ("(FOD)",)),
+# canonical_name -> (slp_external_id, libmelee_internal_id, edge_x, libmelee_name, filename_tags, bottom_bz_y)
+STAGE_INFO: Dict[str, Tuple[int, int, float, str, Tuple[str, ...], float]] = {
+    "BATTLEFIELD": (31, 24, 68.4, "BATTLEFIELD", ("(BF)",), -108.8),
+    "FINAL_DESTINATION": (32, 25, 85.5657, "FINAL_DESTINATION", ("(FD)",), -140.0),
+    "YOSHIS_STORY": (8, 6, 56.0, "YOSHIS_STORY", ("(YS)",), -91.0),
+    "DREAM_LAND_64": (28, 26, 77.2713, "DREAMLAND", ("(DL)",), -123.0),
+    "POKEMON_STADIUM": (3, 18, 87.75, "POKEMON_STADIUM", ("(PS)",), -111.0),
+    "FOUNTAIN_OF_DREAMS": (2, 8, 63.3475, "FOUNTAIN_OF_DREAMS", ("(FOD)",), -146.25),
 }
 
 ALL_KNOWN_STAGE_TAGS: Tuple[str, ...] = tuple(
@@ -95,6 +95,7 @@ def build_stage_maps(stage_names: List[str]) -> Dict[str, object]:
     slp_to_idx: Dict[int, int] = {}
     libmelee_to_idx: Dict[int, int] = {}
     idx_to_edge_x: Dict[int, float] = {}
+    idx_to_bottom_bz: Dict[int, float] = {}
     idx_to_name: Dict[int, str] = {}
     whitelisted_tags = set()
 
@@ -102,10 +103,11 @@ def build_stage_maps(stage_names: List[str]) -> Dict[str, object]:
         key = name.upper()
         if key not in STAGE_INFO:
             raise ValueError(f"Unknown stage name in config: {name!r}")
-        slp_id, lib_id, edge_x, _, tags = STAGE_INFO[key]
+        slp_id, lib_id, edge_x, _, tags, bottom_bz = STAGE_INFO[key]
         slp_to_idx[slp_id] = idx
         libmelee_to_idx[lib_id] = idx
         idx_to_edge_x[idx] = edge_x
+        idx_to_bottom_bz[idx] = bottom_bz
         idx_to_name[idx] = key
         for tag in tags:
             whitelisted_tags.add(tag.upper())
@@ -117,6 +119,7 @@ def build_stage_maps(stage_names: List[str]) -> Dict[str, object]:
         "slp_to_idx": slp_to_idx,
         "libmelee_to_idx": libmelee_to_idx,
         "idx_to_edge_x": idx_to_edge_x,
+        "idx_to_bottom_bz": idx_to_bottom_bz,
         "idx_to_name": idx_to_name,
         "non_whitelisted_filename_tags": non_whitelisted_tags,
     }
@@ -182,7 +185,17 @@ BTN_Y = 0x0800
 BUTTON_NAMES: Tuple[str, ...] = ("A", "B", "Jump", "Z", "Shield")
 
 CONT_DIM_V1 = 25
-CONT_DIM = 28
+CONT_DIM_V2 = 28
+CONT_DIM_V3 = 38
+CONT_DIM = CONT_DIM_V3
+MAX_PROJECTILES = 2
+PROJ_FEAT_PER_ITEM = 5
+PROJ_DIM = MAX_PROJECTILES * PROJ_FEAT_PER_ITEM  # 10
+
+HITSTUN_ACTION_MIN = 75
+HITSTUN_ACTION_MAX = 91
+SHIELDSTUN_ACTION_ID = 181
+
 SELF_ACTION_MAX = 399
 OPP_ACTION_MAX = 341
 OPP_CHAR_MAX_VALID = 26
@@ -192,12 +205,12 @@ SELF_CHAR_VOCAB = 28
 NEUTRAL_STICK_RADIUS = 0.25
 TRIGGER_THRESHOLD = 0.85
 
-# Continuous feature slices affected by horizontal mirroring
-CONT_MIRROR_NEGATE_INDICES: Tuple[int, ...] = (0, 6, 7, 14, 20)
+# Continuous feature slices affected by horizontal mirroring (filtered by < cont_dim in dataset.py)
+CONT_MIRROR_NEGATE_INDICES: Tuple[int, ...] = (0, 6, 7, 14, 20, 28, 30)
 CONT_MIRROR_FLIP_INDICES: Tuple[int, ...] = (10, 22)
 
-# Continuous feature slices perturbed by anti-SD Gaussian noise during training (positions + velocities)
-INPUT_NOISE_CONT_INDICES: Tuple[int, ...] = (0, 1, 6, 7, 8, 14, 15, 20, 21)
+# Continuous feature slices perturbed by anti-SD Gaussian noise during training (positions, velocities, ledge dx/dy)
+INPUT_NOISE_CONT_INDICES: Tuple[int, ...] = (0, 1, 6, 7, 8, 14, 15, 20, 21, 28, 29)
 
 # 11 valid Melee button combinations covering 99.87% of human frames:
 # Bit order: A=1, B=2, Jump=4, Z=8, Shield=16

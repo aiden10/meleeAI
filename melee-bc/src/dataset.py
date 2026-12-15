@@ -121,8 +121,9 @@ def mirror_window_and_targets(
     - Swaps C-stick 1 <-> 3 on target_cstick and prev_cstick (preserving 0, 2, 4, and MASK=5).
     - Remaps target_main and prev_main via main_mirror_map (preserving MASK=len(mirror_map)).
     """
-    neg_idx = list(CONT_MIRROR_NEGATE_INDICES)
-    flip_idx = list(CONT_MIRROR_FLIP_INDICES)
+    cont_d = int(window["cont"].shape[-1])
+    neg_idx = [i for i in CONT_MIRROR_NEGATE_INDICES if i < cont_d]
+    flip_idx = [i for i in CONT_MIRROR_FLIP_INDICES if i < cont_d]
 
     c_map = torch.as_tensor(CSTICK_MIRROR_MAP, dtype=torch.long, device=targets["cstick"].device)
     m_base = torch.as_tensor(main_mirror_map, dtype=torch.long, device=targets["main"].device)

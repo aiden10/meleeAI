@@ -265,7 +265,7 @@ def train_stateful_epoch(
     offstage_w = float(tcfg.get("offstage_loss_weight", 1.0))
     onset_w = float(tcfg.get("button_onset_weight", 1.0))
     noise_std = float(tcfg.get("input_noise_std", 0.0))
-    noise_idx = list(INPUT_NOISE_CONT_INDICES)
+    noise_idx = [i for i in INPUT_NOISE_CONT_INDICES if i < int(model.encoder.cont_dim)]
 
     hx: Optional[torch.Tensor] = None
     total_samples = 0
@@ -1019,6 +1019,7 @@ def run_overfit_sanity(
     default_self_char = int(CHARACTER_INFO[config["target_character"].upper()]["internal_id"])  # type: ignore[arg-type]
     last_metrics: Dict[str, float] = {}
     if trunk_type == "gru" and stateful_bptt:
+        overfit_cfg = {**config, "train": {**config["train"], "input_noise_std": 0.0, "mask_sd_frames": 0}}
         seq_len = int(config["model"].get("seq_len", 128))
         burn_in = int(config["train"].get("burn_in_frames", 16))
         store = MeleeSequenceStore([shard_path], seq_len=seq_len, default_self_char=default_self_char)
@@ -1045,9 +1046,9 @@ def run_overfit_sanity(
                 mirror_prob=0.0,
                 main_mirror_map=mirror_map,
             )
-            tr = train_stateful_epoch(model, optimizer, tr_loader, device, config, log_every=0)
+            tr = train_stateful_epoch(model, optimizer, tr_loader, device, overfit_cfg, log_every=0)
             if epoch in (1, 5, 10, 20, 30, 40, epochs):
-                ev = evaluate_stateful_gru(model, eval_loader, device, config)
+                ev = evaluate_stateful_gru(model, eval_loader, device, overfit_cfg)
                 last_metrics = {**tr, **ev}
                 print(
                     f"[Stateful GRU] Epoch {epoch:2d}/{epochs} | "

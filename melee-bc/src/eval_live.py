@@ -29,10 +29,17 @@ from src.constants import (
     CSTICK_CENTROIDS,
     MAIN_STICK_CENTROIDS_V1,
     OPP_CHAR_UNKNOWN,
+    PROJ_FEAT_PER_ITEM,
     STAGE_INFO,
     build_stage_maps,
 )
-from src.encoding import decode_controller, encode_libmelee_frame, get_player_char_id, get_player_xy
+from src.encoding import (
+    decode_controller,
+    encode_libmelee_frame,
+    encode_libmelee_projectiles,
+    get_player_char_id,
+    get_player_xy,
+)
 from src.model import build_model
 
 AIRDODGE_ACTION_ID = 236
@@ -125,6 +132,8 @@ class LiveBCAgent:
         self.seq_len = int(mcfg.get("seq_len", 64))
         self.is_gru = str(mcfg.get("trunk", "mlp")).lower() == "gru"
         self.cont_dim = int(mcfg.get("cont_dim", CONT_DIM_V1))
+        self.proj_dim = int(mcfg.get("proj_dim", 0))
+        self.max_projectiles = max(0, self.proj_dim // PROJ_FEAT_PER_ITEM)
         self.use_opp_char = int(mcfg.get("opp_char_vocab", 0)) > 0
         self.use_self_char = int(mcfg.get("self_char_vocab", 0)) > 0
         self.use_prev_action = bool(mcfg.get("use_prev_action", False))
@@ -209,6 +218,11 @@ class LiveBCAgent:
         in_prev_buttons = (
             np.zeros(len(BUTTON_NAMES), dtype=np.float32) if self.mask_prev_action else self.prev_buttons.copy()
         )
+        proj_f = (
+            encode_libmelee_projectiles(gamestate, self_port=self_port, max_projectiles=self.max_projectiles)
+            if self.proj_dim > 0
+            else None
+        )
 
         frame_entry: Dict[str, Any] = {
             "cont": cont_f,
@@ -220,6 +234,7 @@ class LiveBCAgent:
             "prev_main": in_prev_main,
             "prev_cstick": in_prev_cstick,
             "prev_buttons": in_prev_buttons,
+            "proj": proj_f,
         }
 
         if self.is_gru and not self.gru_window_mode:
@@ -252,6 +267,11 @@ class LiveBCAgent:
                 if self.use_prev_action
                 else None
             )
+            proj_t = (
+                torch.from_numpy(frame_entry["proj"]).view(1, 1, -1).to(self.device)
+                if self.proj_dim > 0
+                else None
+            )
             feat, self.hidden = self.model.encode_and_trunk(
                 cont_t,
                 self_act_t,
@@ -262,6 +282,7 @@ class LiveBCAgent:
                 prev_main=prev_main_t,
                 prev_cstick=prev_cstick_t,
                 prev_buttons=prev_btn_t,
+                proj=proj_t,
                 hx=self.hidden,
                 return_hidden=True,
                 return_seq=False,
@@ -302,6 +323,11 @@ class LiveBCAgent:
                 if self.use_prev_action
                 else None
             )
+            proj_t = (
+                torch.from_numpy(np.stack([f["proj"] for f in frames_list], axis=0)).unsqueeze(0).to(self.device)
+                if self.proj_dim > 0
+                else None
+            )
             feat = self.model.encode_and_trunk(
                 cont_t,
                 self_act_t,
@@ -312,6 +338,7 @@ class LiveBCAgent:
                 prev_main=prev_main_t,
                 prev_cstick=prev_cstick_t,
                 prev_buttons=prev_btn_t,
+                proj=proj_t,
                 hx=None,
                 return_hidden=False,
                 return_seq=False,
@@ -469,6 +496,7 @@ def run_dry_run(
             on_ground=(frame_idx < 15),
             invulnerable=False,
             invulnerability_left=0,
+            hitstun_frames_left=0,
             action=SimpleNamespace(value=14 if frame_idx < 15 else 25),
         )
         opp_player = SimpleNamespace(
@@ -486,12 +514,25 @@ def run_dry_run(
             on_ground=True,
             invulnerable=False,
             invulnerability_left=0,
+            hitstun_frames_left=0,
             action=SimpleNamespace(value=14),
+        )
+        mock_proj = (
+            [
+                SimpleNamespace(
+                    owner=2,
+                    position=SimpleNamespace(x=float(10.0 - frame_idx * 0.5), y=8.0),
+                    speed=SimpleNamespace(x=-2.5, y=0.0),
+                )
+            ]
+            if frame_idx >= 10
+            else []
         )
         gs = SimpleNamespace(
             frame=frame_idx,
             stage=melee.Stage.BATTLEFIELD,
             players={1: me_player, 2: opp_player},
+            projectiles=mock_proj,
         )
         decoded = agent.step(gs, self_port=1, opp_port=2)
         apply_action_to_controller(ctrl, decoded, flush=True)
@@ -499,7 +540,8 @@ def run_dry_run(
     assert ctrl.flushes == 30
     assert len(ctrl.main_history) == 30 and len(ctrl.c_history) == 30
     print(
-        f"Dry-run PASSED (30 frames, cont_dim={agent.cont_dim}, main_classes={agent.num_main_classes}, "
+        f"Dry-run PASSED (30 frames, cont_dim={agent.cont_dim}, proj_dim={agent.proj_dim}, "
+        f"main_classes={agent.num_main_classes}, "
         f"self_char={agent.use_self_char}, prev_action={agent.use_prev_action}, ar_head={agent.model.head.autoregressive}, "
         f"gru_window_mode={agent.gru_window_mode}): "
         f"sample_main={ctrl.main_history[0]}, last_main={ctrl.main_history[-1]}, "

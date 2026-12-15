@@ -85,6 +85,12 @@ def _extract_post_dict(post: Any, indices: np.ndarray) -> Optional[Dict[str, np.
         halo = (state == HALO_STATES[0]) | (state == HALO_STATES[1])
         invuln = halo.astype(np.float32)
 
+    if post.misc_as is not None:
+        misc_as = _arrow_to_numpy(post.misc_as, np.float32, fill_nan=0.0)[indices]
+        misc_as = np.where(np.isfinite(misc_as), misc_as, np.float32(0.0))
+    else:
+        misc_as = np.zeros(len(indices), dtype=np.float32)
+
     for arr in (x, y, percent, stocks, shield, action_frame, jumps):
         if not np.all(np.isfinite(arr)):
             return None
@@ -102,6 +108,7 @@ def _extract_post_dict(post: Any, indices: np.ndarray) -> Optional[Dict[str, np.
         "invuln": invuln,
         "state": state,
         "character": character,
+        "misc_as": misc_as,
     }
 
 
@@ -180,6 +187,7 @@ def parse_replay(
         return [], f"non_whitelisted_stage_{stage_id}"
     stage_idx = slp_to_idx[stage_id]
     edge_x = float(stage_maps["idx_to_edge_x"][stage_idx])  # type: ignore[index]
+    bottom_bz = float(stage_maps["idx_to_bottom_bz"][stage_idx])  # type: ignore[index]
 
     if hf_dir_override is not None:
         mc_info = HF_MULTICHAR_DIRS[hf_dir_override]
@@ -292,7 +300,10 @@ def parse_replay(
                 stage_edge_x=edge_x,
                 max_jumps=max_jumps,
                 opp_jumps_left=opp_post_full["jumps"][sp][:obs_end],
-                cont_dim=CONT_DIM,
+                cont_dim=int(config["model"].get("cont_dim", CONT_DIM)),
+                stage_bottom_bz=bottom_bz,
+                self_hitstun=self_post_full["misc_as"][sp][:obs_end],
+                opp_hitstun=opp_post_full["misc_as"][sp][:obs_end],
             )
 
             if not np.all(np.isfinite(cont)):

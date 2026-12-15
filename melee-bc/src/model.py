@@ -77,6 +77,7 @@ class FrameEncoder(nn.Module):
         prev_action_dropout: float = 0.4,
         prev_action_span_min: int = 4,
         prev_action_span_max: int = 16,
+        proj_dim: int = 0,
     ) -> None:
         super().__init__()
         self.cont_dim = int(cont_dim)
@@ -116,6 +117,19 @@ class FrameEncoder(nn.Module):
             self.prev_cstick_emb = None
 
         self.output_dim = dim
+        self.proj_dim = int(proj_dim)
+        if self.proj_dim > 0:
+            self.proj_net: Optional[nn.Sequential] = nn.Sequential(
+                nn.Linear(self.proj_dim, 32),
+                nn.LayerNorm(32),
+                nn.GELU(),
+                nn.Linear(32, self.output_dim),
+            )
+            # Zero-initialized residual projection: exact 0.0 at BC->RL handoff (zero OOD shock!)
+            nn.init.zeros_(self.proj_net[-1].weight)
+            nn.init.zeros_(self.proj_net[-1].bias)
+        else:
+            self.proj_net = None
 
     def forward(
         self,
@@ -128,6 +142,7 @@ class FrameEncoder(nn.Module):
         prev_main: Optional[torch.Tensor] = None,
         prev_cstick: Optional[torch.Tensor] = None,
         prev_buttons: Optional[torch.Tensor] = None,
+        proj: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         parts = [
             cont,
@@ -179,7 +194,10 @@ class FrameEncoder(nn.Module):
             parts.append(self.prev_cstick_emb(pc))
             parts.append(pb)
 
-        return torch.cat(parts, dim=-1)
+        out = torch.cat(parts, dim=-1)
+        if self.proj_net is not None and proj is not None:
+            out = out + self.proj_net(proj.to(dtype=out.dtype))
+        return out
 
 
 class MLPTrunk(nn.Module):
@@ -360,6 +378,7 @@ class MeleeBCModel(nn.Module):
         prev_main: Optional[torch.Tensor] = None,
         prev_cstick: Optional[torch.Tensor] = None,
         prev_buttons: Optional[torch.Tensor] = None,
+        proj: Optional[torch.Tensor] = None,
         hx: Optional[torch.Tensor] = None,
         return_hidden: bool = False,
         return_seq: bool = False,
@@ -374,6 +393,7 @@ class MeleeBCModel(nn.Module):
             prev_main=prev_main,
             prev_cstick=prev_cstick,
             prev_buttons=prev_buttons,
+            proj=proj,
         )
         if isinstance(self.trunk, GRUTrunk):
             return self.trunk(encoded, hx=hx, return_hidden=return_hidden, return_seq=return_seq)
@@ -390,6 +410,7 @@ class MeleeBCModel(nn.Module):
         prev_main: Optional[torch.Tensor] = None,
         prev_cstick: Optional[torch.Tensor] = None,
         prev_buttons: Optional[torch.Tensor] = None,
+        proj: Optional[torch.Tensor] = None,
         target_buttons: Optional[torch.Tensor] = None,
         hx: Optional[torch.Tensor] = None,
         return_hidden: bool = False,
@@ -405,6 +426,7 @@ class MeleeBCModel(nn.Module):
             prev_main=prev_main,
             prev_cstick=prev_cstick,
             prev_buttons=prev_buttons,
+            proj=proj,
             hx=hx,
             return_hidden=return_hidden,
             return_seq=return_seq,
@@ -429,6 +451,7 @@ def build_model(config: Dict[str, Any]) -> MeleeBCModel:
     prev_action_span_max = int(mcfg.get("prev_action_span_max", 16))
     autoregressive = bool(mcfg.get("autoregressive_head", False))
     categorical_buttons = bool(mcfg.get("categorical_buttons", False))
+    proj_dim = int(mcfg.get("proj_dim", 0))
 
     encoder = FrameEncoder(
         cont_dim=cont_dim,
@@ -447,6 +470,7 @@ def build_model(config: Dict[str, Any]) -> MeleeBCModel:
         prev_action_dropout=prev_action_dropout,
         prev_action_span_min=prev_action_span_min,
         prev_action_span_max=prev_action_span_max,
+        proj_dim=proj_dim,
     )
     trunk_type = str(mcfg.get("trunk", "mlp")).lower()
     dropout = float(mcfg.get("dropout", 0.1))

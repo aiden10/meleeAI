@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple, Union
+import csv
+import os
+from collections import defaultdict
+from typing import Dict, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -17,13 +20,21 @@ from src.constants import (
     BUTTON_NAMES,
     CONT_DIM,
     CONT_DIM_V1,
+    CONT_DIM_V2,
+    CONT_DIM_V3,
     CSTICK_CENTROIDS,
+    HITSTUN_ACTION_MAX,
+    HITSTUN_ACTION_MIN,
     MAIN_STICK_CENTROIDS_V1,
+    MAX_PROJECTILES,
     NEUTRAL_STICK_RADIUS,
     OPP_ACTION_MAX,
     OPP_CHAR_MAX_VALID,
     OPP_CHAR_UNKNOWN,
+    PROJ_DIM,
+    PROJ_FEAT_PER_ITEM,
     SELF_ACTION_MAX,
+    SHIELDSTUN_ACTION_ID,
     TRIGGER_THRESHOLD,
 )
 
@@ -118,11 +129,14 @@ def encode_frame_arrays(
     max_jumps: int = 2,
     opp_jumps_left: Optional[np.ndarray] = None,
     cont_dim: int = CONT_DIM,
+    stage_bottom_bz: float = -108.8,
+    self_hitstun: Optional[np.ndarray] = None,
+    opp_hitstun: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Encode aligned per-frame arrays into normalized model inputs.
 
     Returns:
-        cont: (N, cont_dim) float32 (28 for v2, 25 for legacy v1)
+        cont: (N, cont_dim) float32 (38 for v3, 28 for v2, 25 for legacy v1)
         self_action: (N,) int16 clamped to [0, 399]
         opp_action: (N,) int16 clamped to [0, 341]
         stage_idx_arr: (N,) int8
@@ -134,7 +148,9 @@ def encode_frame_arrays(
     sy = np.asarray(self_y, dtype=np.float32)
     ox = np.asarray(opp_x, dtype=np.float32)
     oy = np.asarray(opp_y, dtype=np.float32)
-    s_af = np.asarray(self_action_frame, dtype=np.float32)
+    # Match libmelee's integer truncation (`int(state_age)`) so .slp and live frames align bit-for-bit
+    s_af = np.floor(np.maximum(np.asarray(self_action_frame, dtype=np.float32), 0.0))
+    o_af = np.floor(np.maximum(np.asarray(opp_action_frame, dtype=np.float32), 0.0))
 
     cont[:, 0] = sx / 100.0
     cont[:, 1] = sy / 100.0
@@ -156,7 +172,7 @@ def encode_frame_arrays(
     cont[:, 16] = np.asarray(opp_percent, dtype=np.float32) / 100.0
     cont[:, 17] = np.asarray(opp_stocks, dtype=np.float32) / 4.0
     cont[:, 18] = np.asarray(opp_shield, dtype=np.float32) / 60.0
-    cont[:, 19] = np.clip(np.asarray(opp_action_frame, dtype=np.float32), 0.0, 120.0) / 60.0
+    cont[:, 19] = np.clip(o_af, 0.0, 120.0) / 60.0
     cont[:, 20] = (
         np.asarray(opp_speed_air_x, dtype=np.float32)
         + np.asarray(opp_speed_ground_x, dtype=np.float32)
@@ -166,7 +182,12 @@ def encode_frame_arrays(
     cont[:, 23] = np.asarray(opp_on_ground, dtype=np.float32)
     cont[:, 24] = np.asarray(opp_invuln, dtype=np.float32)
 
-    if cont_dim >= CONT_DIM:
+    s_state_i64 = np.asarray(self_state, dtype=np.int64)
+    o_state_i64 = np.asarray(opp_state, dtype=np.int64)
+    s_gnd = np.asarray(self_on_ground, dtype=np.float32)
+    o_gnd = np.asarray(opp_on_ground, dtype=np.float32)
+
+    if cont_dim >= CONT_DIM_V2:
         o_jumps = (
             np.asarray(opp_jumps_left, dtype=np.float32)
             if opp_jumps_left is not None
@@ -176,8 +197,40 @@ def encode_frame_arrays(
         cont[:, 26] = np.clip(o_jumps, 0.0, 6.0) / 6.0
         cont[:, 27] = (np.abs(ox) > float(stage_edge_x)).astype(np.float32)
 
-    self_action = np.clip(np.asarray(self_state, dtype=np.int64), 0, SELF_ACTION_MAX).astype(np.int16)
-    opp_action = np.clip(np.asarray(opp_state, dtype=np.int64), 0, OPP_ACTION_MAX).astype(np.int16)
+    if cont_dim >= CONT_DIM_V3:
+        edge_f = np.float32(stage_edge_x)
+        s_near_ledge_x = np.where(sx >= 0.0, edge_f, -edge_f)
+        o_near_ledge_x = np.where(ox >= 0.0, edge_f, -edge_f)
+        cont[:, 28] = np.clip((s_near_ledge_x - sx) / 50.0, -3.0, 3.0)
+        cont[:, 29] = np.clip((0.0 - sy) / 50.0, -3.0, 3.0)
+        cont[:, 30] = np.clip((o_near_ledge_x - ox) / 50.0, -3.0, 3.0)
+        cont[:, 31] = np.clip((0.0 - oy) / 50.0, -3.0, 3.0)
+        cont[:, 32] = np.clip((sy - np.float32(stage_bottom_bz)) / 100.0, -0.5, 2.5)
+        cont[:, 33] = np.clip(np.hypot(ox - sx, oy - sy) / 100.0, 0.0, 3.0)
+
+        s_in_stun = ((s_state_i64 >= HITSTUN_ACTION_MIN) & (s_state_i64 <= HITSTUN_ACTION_MAX)) | (
+            s_state_i64 == SHIELDSTUN_ACTION_ID
+        )
+        o_in_stun = ((o_state_i64 >= HITSTUN_ACTION_MIN) & (o_state_i64 <= HITSTUN_ACTION_MAX)) | (
+            o_state_i64 == SHIELDSTUN_ACTION_ID
+        )
+        s_hs = (
+            np.floor(np.maximum(np.asarray(self_hitstun, dtype=np.float32), 0.0))
+            if self_hitstun is not None
+            else np.zeros(n, dtype=np.float32)
+        )
+        o_hs = (
+            np.floor(np.maximum(np.asarray(opp_hitstun, dtype=np.float32), 0.0))
+            if opp_hitstun is not None
+            else np.zeros(n, dtype=np.float32)
+        )
+        cont[:, 34] = np.where(s_in_stun, np.clip(s_hs, 0.0, 60.0) / 60.0, np.float32(0.0))
+        cont[:, 35] = np.where(o_in_stun, np.clip(o_hs, 0.0, 60.0) / 60.0, np.float32(0.0))
+        cont[:, 36] = ((s_gnd > 0.5) & (sy > 3.0)).astype(np.float32)
+        cont[:, 37] = ((o_gnd > 0.5) & (oy > 3.0)).astype(np.float32)
+
+    self_action = np.clip(s_state_i64, 0, SELF_ACTION_MAX).astype(np.int16)
+    opp_action = np.clip(o_state_i64, 0, OPP_ACTION_MAX).astype(np.int16)
     stage_idx_arr = np.full((n,), stage_idx, dtype=np.int8)
     return cont, self_action, opp_action, stage_idx_arr
 
@@ -206,6 +259,30 @@ def get_player_xy(player_state: object) -> Tuple[float, float]:
     return float(getattr(player_state, "x")), float(getattr(player_state, "y"))
 
 
+_LIBMELEE_ZERO_INDICES: Optional[Dict[int, Set[int]]] = None
+
+
+def _get_libmelee_zero_indices() -> Dict[int, Set[int]]:
+    """Load libmelee's actiondata.csv zeroindex table to exactly invert Console.__fixframeindexing()."""
+    global _LIBMELEE_ZERO_INDICES
+    if _LIBMELEE_ZERO_INDICES is not None:
+        return _LIBMELEE_ZERO_INDICES
+    table: Dict[int, Set[int]] = defaultdict(set)
+    try:
+        import melee.console as _mc
+
+        csv_path = os.path.join(os.path.dirname(os.path.realpath(_mc.__file__)), "actiondata.csv")
+        if os.path.isfile(csv_path):
+            with open(csv_path, "r", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    if row.get("zeroindex") == "True":
+                        table[int(row["character"])].add(int(row["action"]))
+    except Exception:
+        pass
+    _LIBMELEE_ZERO_INDICES = dict(table)
+    return _LIBMELEE_ZERO_INDICES
+
+
 def encode_libmelee_frame(
     gamestate: object,
     self_port: int,
@@ -218,7 +295,7 @@ def encode_libmelee_frame(
     cont_dim: int = CONT_DIM_V1,
     return_opp_char: bool = False,
 ) -> Union[Tuple[np.ndarray, int, int, int], Tuple[np.ndarray, int, int, int, int]]:
-    """Encode a single live libmelee GameState using exact finite-diff velocity parity."""
+    """Encode a single live libmelee GameState using exact finite-diff velocity and action_frame parity."""
     me = gamestate.players[self_port]
     opp = gamestate.players[opp_port]
     me_x, me_y = get_player_xy(me)
@@ -228,14 +305,26 @@ def encode_libmelee_frame(
     stage_val = int(getattr(stage_obj, "value", stage_obj)) if stage_obj is not None else -1
     libmelee_to_idx: Dict[int, int] = stage_maps["libmelee_to_idx"]  # type: ignore[assignment]
     idx_to_edge_x: Dict[int, float] = stage_maps["idx_to_edge_x"]  # type: ignore[assignment]
+    idx_to_bottom_bz: Dict[int, float] = stage_maps.get("idx_to_bottom_bz", {})  # type: ignore[assignment]
     stage_idx = libmelee_to_idx.get(stage_val, fallback_stage_idx)
     edge_x = idx_to_edge_x[stage_idx]
+    bottom_bz = float(idx_to_bottom_bz.get(stage_idx, -108.8))
 
     me_invuln = 1.0 if (getattr(me, "invulnerable", False) or getattr(me, "invulnerability_left", 0) > 0) else 0.0
     opp_invuln = 1.0 if (getattr(opp, "invulnerable", False) or getattr(opp, "invulnerability_left", 0) > 0) else 0.0
 
     me_air_vx, me_gnd_vx, me_vy = _single_step_velocity(me_x, me_y, prev_self_pos, bool(me.on_ground))
     opp_air_vx, opp_gnd_vx, opp_vy = _single_step_velocity(opp_x, opp_y, prev_opp_pos, bool(opp.on_ground))
+    me_hs = float(getattr(me, "hitstun_frames_left", 0) or 0)
+    opp_hs = float(getattr(opp, "hitstun_frames_left", 0) or 0)
+
+    me_act_id = _get_action_value(me)
+    opp_act_id = _get_action_value(opp)
+    me_char_id = _get_char_value(me)
+    opp_char_id = _get_char_value(opp)
+    zi = _get_libmelee_zero_indices()
+    me_af = max(0.0, float(me.action_frame) - (1.0 if me_act_id in zi.get(me_char_id, ()) else 0.0))
+    opp_af = max(0.0, float(opp.action_frame) - (1.0 if opp_act_id in zi.get(opp_char_id, ()) else 0.0))
 
     cont, self_act, opp_act, stage_arr = encode_frame_arrays(
         self_x=np.array([me_x], dtype=np.float32),
@@ -243,7 +332,7 @@ def encode_libmelee_frame(
         self_percent=np.array([me.percent], dtype=np.float32),
         self_stocks=np.array([me.stock], dtype=np.float32),
         self_shield=np.array([me.shield_strength], dtype=np.float32),
-        self_action_frame=np.array([max(0.0, float(me.action_frame) - 1.0)], dtype=np.float32),
+        self_action_frame=np.array([me_af], dtype=np.float32),
         self_speed_air_x=np.array([me_air_vx], dtype=np.float32),
         self_speed_ground_x=np.array([me_gnd_vx], dtype=np.float32),
         self_speed_y=np.array([me_vy], dtype=np.float32),
@@ -251,29 +340,73 @@ def encode_libmelee_frame(
         self_facing=np.array([1.0 if me.facing else 0.0], dtype=np.float32),
         self_on_ground=np.array([1.0 if me.on_ground else 0.0], dtype=np.float32),
         self_invuln=np.array([me_invuln], dtype=np.float32),
-        self_state=np.array([_get_action_value(me)], dtype=np.int64),
+        self_state=np.array([me_act_id], dtype=np.int64),
         opp_x=np.array([opp_x], dtype=np.float32),
         opp_y=np.array([opp_y], dtype=np.float32),
         opp_percent=np.array([opp.percent], dtype=np.float32),
         opp_stocks=np.array([opp.stock], dtype=np.float32),
         opp_shield=np.array([opp.shield_strength], dtype=np.float32),
-        opp_action_frame=np.array([max(0.0, float(opp.action_frame) - 1.0)], dtype=np.float32),
+        opp_action_frame=np.array([opp_af], dtype=np.float32),
         opp_speed_air_x=np.array([opp_air_vx], dtype=np.float32),
         opp_speed_ground_x=np.array([opp_gnd_vx], dtype=np.float32),
         opp_speed_y=np.array([opp_vy], dtype=np.float32),
         opp_facing=np.array([1.0 if opp.facing else 0.0], dtype=np.float32),
         opp_on_ground=np.array([1.0 if opp.on_ground else 0.0], dtype=np.float32),
         opp_invuln=np.array([opp_invuln], dtype=np.float32),
-        opp_state=np.array([_get_action_value(opp)], dtype=np.int64),
+        opp_state=np.array([opp_act_id], dtype=np.int64),
         stage_idx=stage_idx,
         stage_edge_x=edge_x,
         max_jumps=max_jumps,
         opp_jumps_left=np.array([opp.jumps_left], dtype=np.float32),
         cont_dim=cont_dim,
+        stage_bottom_bz=bottom_bz,
+        self_hitstun=np.array([me_hs], dtype=np.float32),
+        opp_hitstun=np.array([opp_hs], dtype=np.float32),
     )
     if return_opp_char:
-        return cont[0], int(self_act[0]), int(opp_act[0]), int(stage_arr[0]), _get_char_value(opp)
+        return cont[0], int(self_act[0]), int(opp_act[0]), int(stage_arr[0]), opp_char_id
     return cont[0], int(self_act[0]), int(opp_act[0]), int(stage_arr[0])
+
+
+def encode_libmelee_projectiles(
+    gamestate: object,
+    self_port: int,
+    max_projectiles: int = MAX_PROJECTILES,
+) -> np.ndarray:
+    """Encode up to `max_projectiles` nearest active non-self projectiles as [active, rel_x/100, rel_y/100, vx/5, vy/5]."""
+    out = np.zeros((max_projectiles * PROJ_FEAT_PER_ITEM,), dtype=np.float32)
+    projs = getattr(gamestate, "projectiles", None)
+    if not projs or self_port not in gamestate.players:  # type: ignore[attr-defined]
+        return out
+
+    sx, sy = get_player_xy(gamestate.players[self_port])  # type: ignore[attr-defined]
+    candidates = []
+    for pr in projs:
+        owner = int(getattr(pr, "owner", -1))
+        if owner == self_port:
+            continue
+        pos = getattr(pr, "position", None)
+        px = float(pos.x) if pos is not None else float(getattr(pr, "x", 0.0))
+        py = float(pos.y) if pos is not None else float(getattr(pr, "y", 0.0))
+        spd = getattr(pr, "speed", None)
+        vx = float(spd.x) if spd is not None else float(getattr(pr, "x_speed", 0.0))
+        vy = float(spd.y) if spd is not None else float(getattr(pr, "y_speed", 0.0))
+        if not (np.isfinite(px) and np.isfinite(py) and np.isfinite(vx) and np.isfinite(vy)):
+            continue
+        dx = px - sx
+        dy = py - sy
+        dist2 = dx * dx + dy * dy
+        candidates.append((dist2, dx, dy, vx, vy))
+
+    candidates.sort(key=lambda t: t[0])
+    for i, (_, dx, dy, vx, vy) in enumerate(candidates[:max_projectiles]):
+        base = i * PROJ_FEAT_PER_ITEM
+        out[base + 0] = 1.0
+        out[base + 1] = float(np.clip(dx / 100.0, -3.0, 3.0))
+        out[base + 2] = float(np.clip(dy / 100.0, -3.0, 3.0))
+        out[base + 3] = float(np.clip(vx / 5.0, -4.0, 4.0))
+        out[base + 4] = float(np.clip(vy / 5.0, -4.0, 4.0))
+    return out
 
 
 def quantize_main_stick(
