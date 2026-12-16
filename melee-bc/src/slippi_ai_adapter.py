@@ -56,10 +56,14 @@ class SlippiAIOpponent:
             if repo_str not in sys.path:
                 sys.path.insert(0, repo_str)
 
+        import numpy as np
+        if not hasattr(np, "bool"):
+            np.bool = np.bool_  # type: ignore[attr-defined]
+
         import melee
         import melee.console as _mc
 
-        # Shim vladfi1 libmelee >= 0.47 symbols only referenced by unused slippi_ai.dolphin module
+        # Shim vladfi1 libmelee >= 0.47 symbols & __slots__ properties for upstream Windows libmelee
         if not hasattr(_mc, "get_dolphin_version"):
             _mc.get_dolphin_version = lambda *a, **kw: None  # type: ignore[attr-defined]
         if not hasattr(_mc, "DumpConfig"):
@@ -68,6 +72,12 @@ class SlippiAIOpponent:
             _mc.DolphinBuild = object  # type: ignore[attr-defined]
         if not hasattr(_mc, "default_dolphin_install_path"):
             _mc.default_dolphin_install_path = lambda *a, **kw: ""  # type: ignore[attr-defined]
+        if not hasattr(melee.GameState, "fod_platforms"):
+            melee.GameState.fod_platforms = None  # type: ignore[attr-defined]
+        if not hasattr(melee.ControllerState, "processed_button"):
+            melee.ControllerState.processed_button = property(lambda self: self.button)  # type: ignore[attr-defined]
+        if not hasattr(melee.Projectile, "spawn_id"):
+            melee.Projectile.spawn_id = property(lambda self: int(getattr(self, "frame", 0)))  # type: ignore[attr-defined]
 
         import onnxruntime as ort
         from slippi_ai import eval_lib, saving  # type: ignore[import-not-found]
