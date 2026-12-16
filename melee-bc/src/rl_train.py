@@ -105,10 +105,10 @@ LEAGUE_STAGES: Tuple[Dict[str, Any], ...] = (
     {
         "stage_num": 3,
         "name": "Boss",
-        "mix": (1, 4, 2, 1),
+        "mix": (2, 2, 2, 2),
         "cpu_level": 9,
         "smashbot_difficulty": 4,
-        "sai_chars": ("GANONDORF", "FOX", "MARTH", "FALCO"),
+        "sai_chars": ("MARTH", "FALCO", "FOX"),
         "min_win": 1.01,
         "max_sd": 0.0,
         "max_updates": 9999,
@@ -473,6 +473,9 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 ac.value_head.load_state_dict(r_ckpt["value_head_state_dict"])
             if "optimizer_state_dict" in r_ckpt:
                 optimizer.load_state_dict(r_ckpt["optimizer_state_dict"])
+                # Re-apply CLI learning rates so resume overrides saved checkpoint LR
+                optimizer.param_groups[0]["lr"] = float(args.actor_lr)
+                optimizer.param_groups[1]["lr"] = float(args.critic_lr)
             start_update = int(r_ckpt.get("update", 0)) + 1
             total_frames = int(r_ckpt.get("total_frames", 0))
             total_episodes = int(r_ckpt.get("total_episodes", 0))
