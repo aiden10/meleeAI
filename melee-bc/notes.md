@@ -209,11 +209,12 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
   - **Pure-BC 5-Match Benchmarks (`state/v3_bc_benchmark.json`, zero RL yet):**
     - **vs. Lv.3 Marth:** `20%` win (incl. `4–2`, `557` dmg, `0` SDs on FD), `2.20–3.60` stocks, **`325.1 / 100.4` dmg (`3.24x` ratio)**, `2.20` SDs.
     - **vs. Lv.7 Marth:** **`1.20–4.00` stocks** (up from Phase C's `0.60`, peak `3` stocks on FD), **`172.7 / 304.8` dmg** (up from `119.4`), **`1.60` SDs** (slashed from `2.60` before RL!).
-- **Staged League RL Curriculum (`src/rl_train.py --staged-league`):**
-  - Starts from `checkpoints/v3_bc_best.pt` (seeding PFSP with both `v3_bc_best.pt` and Phase 1 `rl_best.pt`), ramping across 3 stages:
-    1. **Stage 1 (Stabilize):** `4 SP + 2 SmashBot (diff 2) + 2 CPU (Lv.7)` → advances at rolling 16-match `win >= 60%` & `sd <= 1.2`.
-    2. **Stage 2 (Imitation):** `2 SP + 2 Slippi-AI (Marth/Falco/Fox) + 2 SmashBot (diff 3) + 2 CPU (Lv.9)` → advances at `win >= 50%` & `sd <= 1.2`.
-    3. **Stage 3 (Full Boss):** `2 SP + 2 Slippi-AI (Ganon/Fox/Marth/Falco) + 2 SmashBot (diff 4) + 2 CPU (Lv.9)`.
+- **Staged League RL Curriculum (`src/rl_train.py --staged-league` — 150 Updates Complete, `13.12M` frames, `1,200` matches, `0` errors):**
+  - Initialized from `checkpoints/v3_bc_best.pt` with Phase 1 `rl_best.pt` seeded in PFSP (`kl_coef=0.04`, `ent_coef=0.006`, `offstage_ad_penalty=0.25`, `stall_penalty=0.0008@180f`, `recovery_bonus=0.0`), ramping cleanly across all 3 stages:
+    1. **Stage 1 (Stabilize, Upd 1–42):** `4 SP + 2 SmashBot (diff 2) + 2 CPU (Lv.7)` → `rew -6.15 -> -5.23`, `sd 2.70 -> 1.49`.
+    2. **Stage 2 (Imitation, Upd 43–92):** `2 SP + 2 Slippi-AI (Marth/Falco/Fox) + 2 SmashBot (diff 3) + 2 CPU (Lv.9)` → `rew -3.15`, `sd 1.20`, `SB 40% (2.85st)`, `CPU 40%`, first-ever win vs. Slippi-AI on Upd 46.
+    3. **Stage 3 (Full Boss, Upd 93–150):** `2 SP + 2 Slippi-AI (Ganon/Fox/Marth/Falco) + 2 SmashBot (diff 4) + 2 CPU (Lv.9)` → Final 10-update avg (Upd 141–150): **`rew=-1.80`**, **`win=43.8%`** (`50–62.5%` on Upd 147–150), **`st=2.88–3.20`**, **`sd=1.05`** (`0.0` offstage AD/min), **`SP 65%`**, **`SAI 10% (1.65st)`**, **`SB diff-4 45% (3.10st)`**, **`Lv.9 CPU 55%`**, `bc_kl=0.069`, `entropy=0.568` (still actively climbing — no plateau!).
+  - Saved checkpoints: `checkpoints/rl_league_latest.pt` (Upd 150) and `checkpoints/rl_league_best.pt` (Upd 126).
 
 ---
 
