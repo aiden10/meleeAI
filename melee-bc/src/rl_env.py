@@ -51,6 +51,70 @@ LEDGE_ACTION_IDS = tuple(
 )
 
 
+@torch.no_grad()
+def compute_ref_hx_starts(
+    ref_model: torch.nn.Module,
+    episode: Dict[str, Any],
+    chunk_len: int,
+    use_opp_char: bool,
+    use_self_char: bool,
+    use_prev_action: bool,
+    ref_proj_dim: int,
+) -> Dict[int, np.ndarray]:
+    """Compute exact chunk-start hidden states for frozen BC reference via vectorized post-match GRU passes."""
+    n_frames = len(episode["cont"])
+    ref_hx_starts: Dict[int, np.ndarray] = {}
+    ref_hidden: Optional[torch.Tensor] = None
+    num_layers = int(ref_model.trunk.num_layers)  # type: ignore[union-attr]
+    hidden_dim = int(ref_model.trunk.hidden_dim)  # type: ignore[union-attr]
+
+    for s in range(0, n_frames, int(chunk_len)):
+        if ref_hidden is None:
+            ref_hx_starts[s] = np.zeros((num_layers, hidden_dim), dtype=np.float32)
+        else:
+            ref_hx_starts[s] = ref_hidden[:, 0, :].cpu().numpy().copy()
+
+        e = min(n_frames, s + int(chunk_len))
+        if e >= n_frames:
+            # Last chunk: no subsequent chunk needs the post-chunk hidden state
+            break
+
+        cont_t = torch.from_numpy(episode["cont"][s:e]).unsqueeze(0).to(dtype=torch.float32)
+        sa_t = torch.from_numpy(episode["self_action"][s:e]).unsqueeze(0).to(dtype=torch.long)
+        oa_t = torch.from_numpy(episode["opp_action"][s:e]).unsqueeze(0).to(dtype=torch.long)
+        st_t = torch.from_numpy(episode["stage_idx"][s:e]).unsqueeze(0).to(dtype=torch.long)
+        oc_t = torch.from_numpy(episode["opp_char"][s:e]).unsqueeze(0).to(dtype=torch.long) if use_opp_char else None
+        sc_t = torch.from_numpy(episode["self_char"][s:e]).unsqueeze(0).to(dtype=torch.long) if use_self_char else None
+        pm_t = torch.from_numpy(episode["prev_main"][s:e]).unsqueeze(0).to(dtype=torch.long) if use_prev_action else None
+        pc_t = torch.from_numpy(episode["prev_cstick"][s:e]).unsqueeze(0).to(dtype=torch.long) if use_prev_action else None
+        pb_t = (
+            torch.from_numpy(episode["prev_buttons"][s:e]).unsqueeze(0).to(dtype=torch.float32)
+            if use_prev_action
+            else None
+        )
+        proj_t = (
+            torch.from_numpy(episode["proj"][s:e]).unsqueeze(0).to(dtype=torch.float32)
+            if (ref_proj_dim > 0 and "proj" in episode)
+            else None
+        )
+        _, ref_hidden = ref_model.encode_and_trunk(  # type: ignore[operator]
+            cont_t,
+            sa_t,
+            oa_t,
+            st_t,
+            opp_char=oc_t,
+            self_char=sc_t,
+            prev_main=pm_t,
+            prev_cstick=pc_t,
+            prev_buttons=pb_t,
+            proj=proj_t,
+            hx=ref_hidden,
+            return_hidden=True,
+            return_seq=False,
+        )
+    return ref_hx_starts
+
+
 def compute_gae_and_chunk(
     episode: Dict[str, Any],
     chunk_len: int = 128,
@@ -161,12 +225,6 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
         ac.value_head.load_state_dict(ckpt["value_head_state_dict"])
     ac.eval()
 
-    # Track frozen BC reference hidden state alongside actor hidden state for exact recurrent KL anchoring
-    ref_ckpt = torch.load(ref_weights_path, map_location="cpu", weights_only=False)
-    ref_model = build_model(ref_ckpt["config"])
-    ref_model.load_state_dict(ref_ckpt["model_state_dict"])
-    ref_model.eval()
-
     mcfg = config["model"]
     target_char = config["target_character"].upper()
     char_info = CHARACTER_INFO[target_char]
@@ -175,7 +233,6 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     cont_dim = int(mcfg.get("cont_dim", CONT_DIM_V1))
     proj_dim = int(mcfg.get("proj_dim", 0))
     max_projs = max(0, proj_dim // PROJ_FEAT_PER_ITEM)
-    ref_proj_dim = int(ref_ckpt["config"]["model"].get("proj_dim", 0))
     use_opp_char = int(mcfg.get("opp_char_vocab", 0)) > 0
     use_self_char = int(mcfg.get("self_char_vocab", 0)) > 0
     use_prev_action = bool(mcfg.get("use_prev_action", False))
@@ -287,10 +344,8 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     buf_val: List[float] = []
     buf_rew: List[float] = []
     hx_starts: Dict[int, np.ndarray] = {}
-    ref_hx_starts: Dict[int, np.ndarray] = {}
 
     hidden: Optional[torch.Tensor] = None
-    ref_hidden: Optional[torch.Tensor] = None
     prev_self_pos: Optional[Tuple[float, float]] = None
     prev_opp_pos: Optional[Tuple[float, float]] = None
     prev_main = num_main
@@ -344,7 +399,6 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                 cur_frame = int(getattr(gamestate, "frame", -123))
                 if cur_frame < 0 or 1 not in gamestate.players or 2 not in gamestate.players:
                     hidden = None
-                    ref_hidden = None
                     prev_self_pos = None
                     prev_opp_pos = None
                     prev_main = num_main
@@ -499,10 +553,6 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                         hx_starts[step_idx] = np.zeros((ac.actor.trunk.num_layers, ac.actor.trunk.hidden_dim), dtype=np.float32)
                     else:
                         hx_starts[step_idx] = hidden[:, 0, :].cpu().numpy().copy()
-                    if ref_hidden is None:
-                        ref_hx_starts[step_idx] = np.zeros((ref_model.trunk.num_layers, ref_model.trunk.hidden_dim), dtype=np.float32)
-                    else:
-                        ref_hx_starts[step_idx] = ref_hidden[:, 0, :].cpu().numpy().copy()
 
                 cont_t = torch.from_numpy(cont_f).view(1, 1, -1)
                 sa_t = torch.tensor([[sa_f]], dtype=torch.long)
@@ -534,22 +584,6 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                     hx=hidden,
                     temperature=temperature,
                 )
-                with torch.no_grad():
-                    _, ref_hidden = ref_model.encode_and_trunk(
-                        cont_t,
-                        sa_t,
-                        oa_t,
-                        st_t,
-                        opp_char=oc_t,
-                        self_char=sc_t,
-                        prev_main=pm_t,
-                        prev_cstick=pc_t,
-                        prev_buttons=pb_t,
-                        proj=(proj_t if ref_proj_dim > 0 else None),
-                        hx=ref_hidden,
-                        return_hidden=True,
-                        return_seq=False,
-                    )
 
                 btn_vec_np = btn_cond_t.numpy().astype(np.float32)
                 buf_cont.append(cont_f)
@@ -620,10 +654,25 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
         "values": np.array(buf_val, dtype=np.float32),
         "rewards": np.array(buf_rew, dtype=np.float32),
         "hx_starts": hx_starts,
-        "ref_hx_starts": ref_hx_starts,
     }
     if proj_dim > 0:
         episode["proj"] = np.stack(buf_proj, axis=0).astype(np.float32)
+
+    # Vectorized post-match pass for frozen BC reference hidden states (removes 1 full GRU call per live frame!)
+    ref_ckpt = torch.load(ref_weights_path, map_location="cpu", weights_only=False)
+    ref_model = build_model(ref_ckpt["config"])
+    ref_model.load_state_dict(ref_ckpt["model_state_dict"])
+    ref_model.eval()
+    ref_proj_dim = int(ref_ckpt["config"]["model"].get("proj_dim", 0))
+    episode["ref_hx_starts"] = compute_ref_hx_starts(
+        ref_model=ref_model,
+        episode=episode,
+        chunk_len=chunk_len,
+        use_opp_char=use_opp_char,
+        use_self_char=use_self_char,
+        use_prev_action=use_prev_action,
+        ref_proj_dim=ref_proj_dim,
+    )
     chunks = compute_gae_and_chunk(episode, chunk_len=chunk_len, gamma=gamma, gae_lambda=gae_lambda)
     mins = max(n_frames / 3600.0, 1e-6)
     won_ko = last_opp_stocks <= 0 and last_self_stocks > 0

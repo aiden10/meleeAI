@@ -105,7 +105,7 @@ LEAGUE_STAGES: Tuple[Dict[str, Any], ...] = (
     {
         "stage_num": 3,
         "name": "Boss",
-        "mix": (2, 2, 2, 2),
+        "mix": (1, 4, 2, 1),
         "cpu_level": 9,
         "smashbot_difficulty": 4,
         "sai_chars": ("GANONDORF", "FOX", "MARTH", "FALCO"),
@@ -192,10 +192,10 @@ class SelfPlayPool:
         self.save()
         return pool_id
 
-    def sample(self, latest_weights: Path, latest_prob: float = 0.25) -> Tuple[str, Path]:
+    def sample(self, latest_weights: Path, latest_prob: float = 0.40) -> Tuple[str, Path]:
         if not self.entries or random.random() < latest_prob:
             return "self_latest", latest_weights
-        weights = [(1.0 - float(e["ema_win"])) ** 2 + 0.15 for e in self.entries]
+        weights = [(1.0 - float(e["ema_win"])) ** 2 + 0.05 for e in self.entries]
         chosen = random.choices(self.entries, weights=weights, k=1)[0]
         return str(chosen["id"]), Path(chosen["path"])
 
@@ -619,7 +619,7 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 "max_match_frames": int(args.max_match_frames),
             }
             if opp_type == "selfplay" and sp_pool is not None:
-                pool_id, opp_ckpt = sp_pool.sample(rollout_weights, latest_prob=0.25)
+                pool_id, opp_ckpt = sp_pool.sample(rollout_weights, latest_prob=0.40)
                 task["opponent_char"] = target_char
                 task["opponent_checkpoint"] = str(opp_ckpt)
                 task["opponent_pool_id"] = pool_id
