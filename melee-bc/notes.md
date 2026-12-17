@@ -213,8 +213,13 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
   - Initialized from `checkpoints/v3_bc_best.pt` with Phase 1 `rl_best.pt` seeded in PFSP (`kl_coef=0.04`, `ent_coef=0.006`, `offstage_ad_penalty=0.25`, `stall_penalty=0.0008@180f`, `recovery_bonus=0.0`), ramping cleanly across all 3 stages:
     1. **Stage 1 (Stabilize, Upd 1–42):** `4 SP + 2 SmashBot (diff 2) + 2 CPU (Lv.7)` → `rew -6.15 -> -5.23`, `sd 2.70 -> 1.49`.
     2. **Stage 2 (Imitation, Upd 43–92):** `2 SP + 2 Slippi-AI (Marth/Falco/Fox) + 2 SmashBot (diff 3) + 2 CPU (Lv.9)` → `rew -3.15`, `sd 1.20`, `SB 40% (2.85st)`, `CPU 40%`, first-ever win vs. Slippi-AI on Upd 46.
-    3. **Stage 3 (Full Boss, Upd 93–150):** `2 SP + 2 Slippi-AI (Ganon/Fox/Marth/Falco) + 2 SmashBot (diff 4) + 2 CPU (Lv.9)` → Final 10-update avg (Upd 141–150): **`rew=-1.80`**, **`win=43.8%`** (`50–62.5%` on Upd 147–150), **`st=2.88–3.20`**, **`sd=1.05`** (`0.0` offstage AD/min), **`SP 65%`**, **`SAI 10% (1.65st)`**, **`SB diff-4 45% (3.10st)`**, **`Lv.9 CPU 55%`**, `bc_kl=0.069`, `entropy=0.568` (still actively climbing — no plateau!).
-  - Saved checkpoints: `checkpoints/rl_league_latest.pt` (Upd 150) and `checkpoints/rl_league_best.pt` (Upd 126).
+    3. **Stage 3 (Full Boss, Upd 93–150):** `2 SP + 2 Slippi-AI (Ganon/Fox/Marth/Falco) + 2 SmashBot (diff 4) + 2 CPU (Lv.9)` → Final 10-update avg (Upd 141–150): `rew=-1.80`, `win=43.8%`, `st=2.88–3.20`, `sd=1.05`, `SP 65%`, `SAI 10% (1.65st)`, `SB diff-4 45% (3.10st)`, `Lv.9 CPU 55%`.
+    4. **Stage 3 Tuning & Rebalance (Upd 151–309, `25.07M` frames, `2,472` matches total):**
+       - Added vectorized post-match BC reference pass (`f5b1520`), boosting per-worker speed `1.5× → 2.3×` (~28–40% faster).
+       - Updates 151–209 tested a `1/4/2/1` mix + `kl_coef=0.025` + `90f` stall grace, which lifted Lv.9 CPUs (`73%`) but stalled against Slippi-AI (`1.34st`) due to ~75% overall losses.
+       - Updates 210–309 (`cc4dd26`) restored balanced `2/2/2/2` (`Marth/Falco/Fox` human-imitation Slippi-AI), restored `kl_coef=0.04`, lowered `ent_coef=0.004`, lowered learning rates (`1.5e-5` / `7.5e-5`), and kept `90f` stall grace.
+       - **Final 20-Update Average (Upd 290–309, 160 matches):** **`win=56.2%`** (peaking at **`87.5%`** on Upd 290), **`st=3.20–2.88`**, **`dmg=329.5 / 388.7`**, **`sd=0.96`** (`0.01` offstage AD/min), **`Lv.9 CPU 98% (3.98st, 0.62 SD)`**, **`SmashBot diff-4 80% (3.70st, 1.15 SD)`**, **`Slippi-AI 8% (1.93st, peak 3.5st)`**, **`Self-Play 40%`**.
+  - Saved checkpoints: `checkpoints/rl_league_latest.pt` (Upd 309) and `checkpoints/rl_league_best.pt` (Upd 290, `best_score=9.091`).
 
 ---
 
