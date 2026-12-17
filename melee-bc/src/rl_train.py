@@ -105,7 +105,7 @@ LEAGUE_STAGES: Tuple[Dict[str, Any], ...] = (
     {
         "stage_num": 3,
         "name": "Boss",
-        "mix": (2, 2, 2, 2),
+        "mix": (2, 3, 2, 1),
         "cpu_level": 9,
         "smashbot_difficulty": 4,
         "sai_chars": ("MARTH", "FALCO", "FOX"),
@@ -632,6 +632,8 @@ def run_rl_training(args: argparse.Namespace) -> None:
                 task["opponent_char"] = sai_char
                 task["slippi_ai_model"] = str(resolve_slippi_ai_model(slippi_ai_models_dir, sai_char))
                 task["slippi_ai_repo"] = str(slippi_ai_repo)
+                if args.slippi_ai_temperature is not None:
+                    task["slippi_ai_temperature"] = float(args.slippi_ai_temperature)
             elif opp_type == "smashbot":
                 task["opponent_char"] = "FOX"
                 task["smashbot_dir"] = str(smashbot_dir)
@@ -931,6 +933,7 @@ def main() -> None:
     parser.add_argument("--opponents", nargs="+", default=None)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--opponent-temperature", type=float, default=1.0)
+    parser.add_argument("--slippi-ai-temperature", type=float, default=None)
     parser.add_argument("--chunk-len", type=int, default=128)
     parser.add_argument("--gamma", type=float, default=0.997)
     parser.add_argument("--gae-lambda", type=float, default=0.95)

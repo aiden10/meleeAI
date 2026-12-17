@@ -314,13 +314,14 @@ def collect_episode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     if opponent_type == "slippi_ai":
         from src.slippi_ai_adapter import SlippiAIOpponent
 
+        slippi_ai_temp = float(task.get("slippi_ai_temperature", opp_temperature))
         slippi_ai_opp = SlippiAIOpponent(
             controller=controller_opp,
             model_path=Path(task["slippi_ai_model"]),
             port=2,
             opponent_port=1,
             console_delay=0,
-            temperature=opp_temperature,
+            temperature=slippi_ai_temp,
             num_threads=1,
             slippi_ai_repo=Path(task["slippi_ai_repo"]) if task.get("slippi_ai_repo") else None,
         )
