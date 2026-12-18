@@ -219,7 +219,16 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
        - Updates 151–209 tested a `1/4/2/1` mix + `kl_coef=0.025` + `90f` stall grace, which lifted Lv.9 CPUs (`73%`) but stalled against Slippi-AI (`1.34st`) due to ~75% overall losses.
        - Updates 210–309 (`cc4dd26`) restored balanced `2/2/2/2` (`Marth/Falco/Fox` human-imitation Slippi-AI), restored `kl_coef=0.04`, lowered `ent_coef=0.004`, lowered learning rates (`1.5e-5` / `7.5e-5`), and kept `90f` stall grace.
        - **Final 20-Update Average (Upd 290–309, 160 matches):** **`win=56.2%`** (peaking at **`87.5%`** on Upd 290), **`st=3.20–2.88`**, **`dmg=329.5 / 388.7`**, **`sd=0.96`** (`0.01` offstage AD/min), **`Lv.9 CPU 98% (3.98st, 0.62 SD)`**, **`SmashBot diff-4 80% (3.70st, 1.15 SD)`**, **`Slippi-AI 8% (1.93st, peak 3.5st)`**, **`Self-Play 40%`**.
-  - Saved checkpoints: `checkpoints/rl_league_latest.pt` (Upd 309) and `checkpoints/rl_league_best.pt` (Upd 290, `best_score=9.091`).
+    5. **Re-Anchored Stepping Stone (`Upd 310–409`, `32.06M` frames, `3,272` matches total):**
+       - Moved the KL anchor forward from Update 0 to `checkpoints/rl_anchor_upd309.pt` (`kl_coef=0.02`, breaking the 90-update `bc_kl=0.085` ceiling), shifted mix to `2 SP / 3 Slippi-AI / 2 SmashBot / 1 Lv.9 CPU`, and ran Slippi-AI (`Marth/Falco/Fox`) at a `1.15` stepping-stone temperature (`17d59bf`).
+       - Moved all project files cleanly out of `melee-bc/` to the repository root (`bfccbef`).
+       - **Final 20-Update Average (Upd 390–409, 160 matches):** **`win=69.4%`** (`70.0%` over Upd 400–409, including a **perfect `100%` 8–0 sweep** on Upd 392 and positive average rewards `+0.66` on Upd 390 & `+0.09` on Upd 407!), **`st=3.53–2.64`**, **`dmg=341.0 / 369.6`**, **`sd=0.94`** (`0.02` offstage AD/min), **`Lv.9 CPU 100% (4.00st, 0.20 SD in Upd 400–409)`**, **`SmashBot diff-4 98% (3.98st, 0.82 SD)`**, **`Slippi-AI @ 1.15: 53% wins / 3.30st`** (Upd 400–409), **`Self-Play 62%`**.
+       - **Full-Strength `1.0` Slippi-AI Spot Check (Update 409 on Battlefield):** Beat `Marth` (**`4–3`**, `357` dmg, `0` SD), pushed `Fox` to last stock (**`3–4`**, `396` dmg), took 2 stocks off `Falco` (**`2–4`**, `263` dmg, `0` SD), and lost `0–4` to reinforcement-learning Phillip `Ganondorf` (`ganon_d18_ditto.onnx`).
+    6. **Full-Strength `1.0` Slippi-AI Overnight Run (`Upd 410–559`, active — currently at `Upd 516`, `38.83M` frames, `4,128` matches):**
+       - Re-anchored to `checkpoints/rl_anchor_upd409.pt` (`kl_coef=0.02`, `ent_coef=0.003`), tightened Slippi-AI (`Marth/Falco/Fox`) from `1.15 → 1.0` full strength, keeping `2/3/2/1` mix and `90f` anti-idle penalty.
+       - **Latest 20-Update Average (`Upd 497–516`, 160 matches):** **`win=63.7%`** (up from `56.9%` in Upd 410–429), **`rew=-1.33`**, **`st=3.36–2.61`**, **`dmg=298 / 347`**, **`sd=0.82`** (`0.02` offstage AD/min), **`Lv.9 CPU 100%`** (**99 wins in a row**), **`SmashBot diff-4 100%`** (**154 wins in a row**, `4.00` stocks every match), **`Full-Strength 1.0 Slippi-AI 28% (2.63st)`** (up from `18% / 2.42st` in Upd 410–429), **`Self-Play 62%`**.
+       - **New All-Time Record on Update 506:** Perfect **8–0 sweep (`100%`)** including **3–0 vs. full-strength `1.0` Slippi-AI**, `4.00–1.62` avg stocks, `0.25` self-destructs, and **`+1.95`** avg reward (`best_score=10.332`).
+  - Saved checkpoints: `checkpoints/rl_league_latest.pt` (Upd 516+), `checkpoints/rl_league_best.pt` (Upd 506, `best_score=10.332`), `checkpoints/rl_anchor_upd409.pt` (Upd 409 anchor).
 
 ---
 
