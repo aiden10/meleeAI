@@ -1,5 +1,5 @@
 {
-  "next_id": 27,
+  "next_id": 32,
   "entries": [
     {
       "id": "pool_000_bc_ft",
@@ -21,78 +21,78 @@
       "id": "pool_009_upd096",
       "label": "upd096",
       "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_009_upd096.pt",
-      "ema_win": 0.6998,
-      "games": 27,
-      "anchor": false
-    },
-    {
-      "id": "pool_012_upd132",
-      "label": "upd132",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_012_upd132.pt",
-      "ema_win": 0.6857,
-      "games": 12,
-      "anchor": false
-    },
-    {
-      "id": "pool_013_upd144",
-      "label": "upd144",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_013_upd144.pt",
-      "ema_win": 0.7942,
-      "games": 19,
+      "ema_win": 0.8312,
+      "games": 29,
       "anchor": false
     },
     {
       "id": "pool_016_upd180",
       "label": "upd180",
       "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_016_upd180.pt",
-      "ema_win": 0.6284,
-      "games": 14,
+      "ema_win": 0.791,
+      "games": 16,
       "anchor": false
     },
     {
       "id": "pool_020_upd228",
       "label": "upd228",
       "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_020_upd228.pt",
-      "ema_win": 0.4385,
-      "games": 16,
+      "ema_win": 0.5958,
+      "games": 26,
       "anchor": false
     },
     {
       "id": "pool_021_upd240",
       "label": "upd240",
       "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_021_upd240.pt",
-      "ema_win": 0.7491,
-      "games": 14,
+      "ema_win": 0.6875,
+      "games": 21,
       "anchor": false
     },
     {
       "id": "pool_022_upd252",
       "label": "upd252",
       "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_022_upd252.pt",
-      "ema_win": 0.5781,
-      "games": 6,
+      "ema_win": 0.8031,
+      "games": 13,
       "anchor": false
     },
     {
       "id": "pool_024_upd276",
       "label": "upd276",
       "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_024_upd276.pt",
-      "ema_win": 0.1484,
-      "games": 10,
+      "ema_win": 0.5226,
+      "games": 19,
       "anchor": false
     },
     {
       "id": "pool_025_upd288",
       "label": "upd288",
       "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_025_upd288.pt",
-      "ema_win": 0.0,
-      "games": 3,
+      "ema_win": 0.8013,
+      "games": 12,
       "anchor": false
     },
     {
       "id": "pool_026_upd300",
       "label": "upd300",
       "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_026_upd300.pt",
+      "ema_win": 0.7188,
+      "games": 6,
+      "anchor": false
+    },
+    {
+      "id": "pool_030_upd348",
+      "label": "upd348",
+      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_030_upd348.pt",
+      "ema_win": 0.1384,
+      "games": 9,
+      "anchor": false
+    },
+    {
+      "id": "pool_031_upd360",
+      "label": "upd360",
+      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_031_upd360.pt",
       "ema_win": 0.5,
       "games": 0,
       "anchor": false
