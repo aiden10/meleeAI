@@ -73,10 +73,10 @@ def _append_metrics_row(csv_path: Path, row: Dict[str, Any]) -> None:
 
 
 def _git_commit_progress(project_root: Path, message: str) -> None:
-    repo_root = project_root.parent
+    repo_root = project_root
     try:
         subprocess.run(
-            ["git", "add", "melee-bc/state/metrics.csv", "melee-bc/state/progress.json"],
+            ["git", "add", "state/metrics.csv", "state/progress.json"],
             cwd=str(repo_root),
             check=True,
             capture_output=True,

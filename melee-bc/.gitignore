@@ -1,7 +1,0 @@
-data/
-checkpoints/*
-!checkpoints/rl_league_best.pt
-!checkpoints/rl_league_latest.pt
-__pycache__/
-*.pyc
-*.tmp

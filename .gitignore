@@ -1,2 +1,8 @@
-__pycache__
-melee-bc/external/
+__pycache__/
+*.pyc
+*.tmp
+data/
+external/
+checkpoints/*
+!checkpoints/rl_league_best.pt
+!checkpoints/rl_league_latest.pt

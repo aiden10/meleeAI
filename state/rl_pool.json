@@ -4,7 +4,7 @@
     {
       "id": "pool_000_bc_ft",
       "label": "bc_ft",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_000_bc_ft.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_000_bc_ft.pt",
       "ema_win": 0.9993,
       "games": 36,
       "anchor": true
@@ -12,7 +12,7 @@
     {
       "id": "pool_001_rl_best",
       "label": "rl_best",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_001_rl_best.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_001_rl_best.pt",
       "ema_win": 0.9839,
       "games": 92,
       "anchor": true
@@ -20,7 +20,7 @@
     {
       "id": "pool_009_upd096",
       "label": "upd096",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_009_upd096.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_009_upd096.pt",
       "ema_win": 0.8312,
       "games": 29,
       "anchor": false
@@ -28,7 +28,7 @@
     {
       "id": "pool_016_upd180",
       "label": "upd180",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_016_upd180.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_016_upd180.pt",
       "ema_win": 0.791,
       "games": 16,
       "anchor": false
@@ -36,7 +36,7 @@
     {
       "id": "pool_020_upd228",
       "label": "upd228",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_020_upd228.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_020_upd228.pt",
       "ema_win": 0.5958,
       "games": 26,
       "anchor": false
@@ -44,7 +44,7 @@
     {
       "id": "pool_021_upd240",
       "label": "upd240",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_021_upd240.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_021_upd240.pt",
       "ema_win": 0.6875,
       "games": 21,
       "anchor": false
@@ -52,7 +52,7 @@
     {
       "id": "pool_022_upd252",
       "label": "upd252",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_022_upd252.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_022_upd252.pt",
       "ema_win": 0.8031,
       "games": 13,
       "anchor": false
@@ -60,7 +60,7 @@
     {
       "id": "pool_024_upd276",
       "label": "upd276",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_024_upd276.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_024_upd276.pt",
       "ema_win": 0.5226,
       "games": 19,
       "anchor": false
@@ -68,7 +68,7 @@
     {
       "id": "pool_025_upd288",
       "label": "upd288",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_025_upd288.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_025_upd288.pt",
       "ema_win": 0.8013,
       "games": 12,
       "anchor": false
@@ -76,7 +76,7 @@
     {
       "id": "pool_026_upd300",
       "label": "upd300",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_026_upd300.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_026_upd300.pt",
       "ema_win": 0.7188,
       "games": 6,
       "anchor": false
@@ -84,7 +84,7 @@
     {
       "id": "pool_030_upd348",
       "label": "upd348",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_030_upd348.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_030_upd348.pt",
       "ema_win": 0.1384,
       "games": 9,
       "anchor": false
@@ -92,7 +92,7 @@
     {
       "id": "pool_031_upd360",
       "label": "upd360",
-      "path": "/mnt/c/Users/aiden/Documents/melee/melee-bc/checkpoints/rl_pool/pool_031_upd360.pt",
+      "path": "/mnt/c/Users/aiden/Documents/melee/checkpoints/rl_pool/pool_031_upd360.pt",
       "ema_win": 0.5,
       "games": 0,
       "anchor": false

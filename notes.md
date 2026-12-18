@@ -278,7 +278,7 @@ With a competent BC prior that still SD'd `~2.2` times/match and air-dodged `~8.
 
 ## Running Live Play (1x Speed in Visible Dolphin)
 
-Run all commands from inside `melee-bc/` (`cd C:\Users\aiden\Documents\melee\melee-bc`).
+Run all commands from the repository root (`cd C:\Users\aiden\Documents\melee`).
 
 Swap `--checkpoint` to whichever model you want to watch:
 - `checkpoints/rl_league_best.pt` (latest v3 Staged League RL model)
