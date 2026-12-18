@@ -17,8 +17,8 @@ https://github.com/user-attachments/assets/d885890f-d25c-4976-91e3-662032066be5
 | :--- | :---: | :---: | :--- |
 | **Level 9 CPUs** *(Marth, Fox, Falco, Falcon, Peach)* | **100%** | **4.00** | 142 wins in a row (`0.30` self-destructs) |
 | **SmashBot Fox** *(max difficulty 4)* | **100%** | **4.00** | 68 wins in a row (`0.38` self-destructs) |
-| **Slippi-AI** *(Marth, Falco, Fox imitation @ full strength `1.0`)* | **23%** | **2.55** | Increased from 18% -> 23%; 3–0 sweep on Update 506 |
-| **Overall** | **58.8%** | **3.28 – 2.52** | `0.62` self-destructs/match; recorded 8–0 sweep on Update 506 |
+| **Slippi-AI** *(Marth, Falco, Fox imitation @ full strength `1.0`)* | **23%** | **2.55** | Achieved 3 wins in a row |
+| **Overall** | **58.8%** | **3.28 – 2.52** | `0.62` self-destructs/match |
 
 Checkpoints are saved in `checkpoints/rl_league_latest.pt` and `checkpoints/rl_league_best.pt`. See `notes.md` for the full log and `dashboard.html` (`python visualize.py`) for training curves.
 
